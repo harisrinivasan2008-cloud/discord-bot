@@ -757,25 +757,114 @@ bot = commands.Bot(
 
 _commands_synced = False
 
-# Optional Web server for cloud health checks (only runs if PORT is explicitly set)
-async def start_web_server():
-    port_env = os.getenv("PORT")
-    if not port_env:
-        return
+_dashboard_runner = None
 
-    async def handle_ping(request):
-        return web.Response(text="Discord Bot is active and running!")
-
+def days_until_birthday(month: int, day: int) -> int:
     try:
-        app = web.Application()
-        app.router.add_get("/", handle_ping)
-        app.router.add_get("/health", handle_ping)
+        now_date = datetime.datetime.now(datetime.timezone.utc).date()
+        for yr in (now_date.year, now_date.year + 1, now_date.year + 2, now_date.year + 4):
+            try:
+                candidate = datetime.date(yr, int(month), int(day))
+            except ValueError:
+                continue
+            if candidate >= now_date:
+                return (candidate - now_date).days
+    except Exception:
+        pass
+    return 999
+
+def get_dashboard_context() -> dict:
+    return {
+        "bot": bot,
+        "base_dir": os.path.dirname(os.path.abspath(__file__)),
+        "BOT_OWNER_ID": BOT_OWNER_ID,
+        "is_user_admin": is_user_admin,
+        "is_server_owner_or_extraowner": is_server_owner_or_extraowner,
+        "is_separator_role_name": is_separator_role_name,
+        "get_antinuke_config": get_antinuke_config,
+        "set_antinuke_config": set_antinuke_config,
+        "get_automod_config": get_automod_config,
+        "set_automod_config": set_automod_config,
+        "get_autorole_config": get_autorole_config,
+        "set_autorole_config": set_autorole_config,
+        "get_default_prefix": get_default_prefix,
+        "set_default_prefix": set_default_prefix,
+        "remove_default_prefix": remove_default_prefix,
+        "get_greet_config": get_greet_config,
+        "set_greet_config": set_greet_config,
+        "build_welcome_card": build_welcome_card,
+        "get_bye_channel": get_bye_channel,
+        "set_bye_channel": set_bye_channel,
+        "remove_bye_channel": remove_bye_channel,
+        "get_birthday_config": get_birthday_config,
+        "set_birthday_config": set_birthday_config,
+        "build_birthday_panel_embed": build_birthday_panel_embed,
+        "BirthdayPanelView": BirthdayPanelView,
+        "days_until_birthday": days_until_birthday,
+        "get_leveling_config": get_leveling_config,
+        "set_leveling_config": set_leveling_config,
+        "xp_needed_for_level": xp_needed_for_level,
+        "get_reaction_roles_config": get_reaction_roles_config,
+        "set_reaction_roles_config": set_reaction_roles_config,
+        "resolve_reaction_emoji": resolve_reaction_emoji,
+        "parse_reaction_panel_color": parse_reaction_panel_color,
+        "build_reaction_panel_embed": build_reaction_panel_embed,
+        "get_checklists_config": get_checklists_config,
+        "set_checklists_config": set_checklists_config,
+        "parse_checklist_tasks": parse_checklist_tasks,
+        "build_checklist_embed": build_checklist_embed,
+        "build_checklist_view": build_checklist_view,
+        "get_stay_vc_config": get_stay_vc_config,
+        "set_stay_vc_config": set_stay_vc_config,
+        "disable_stay_vc": disable_stay_vc,
+        "safe_voice_connect": safe_voice_connect,
+        "get_bump_config": get_bump_config,
+        "save_bump_config": save_bump_config,
+        "disable_bump_config": disable_bump_config,
+        "load_follow_config": load_follow_config,
+        "save_follow_config": save_follow_config,
+        "get_extraowner_ids": get_extraowner_ids,
+        "add_extraowner": add_extraowner,
+        "remove_extraowner": remove_extraowner,
+        "get_whitelist_ids": get_whitelist_ids,
+        "add_whitelist_user": add_whitelist_user,
+        "remove_whitelist_user": remove_whitelist_user,
+        "get_server_admin_ids": get_server_admin_ids,
+        "add_server_admin": add_server_admin,
+        "remove_server_admin": remove_server_admin,
+    }
+
+# Web server for Olympus-style Control Dashboard + cloud health checks
+async def start_web_server():
+    global _dashboard_runner
+    if _dashboard_runner is not None:
+        return
+    try:
+        import dashboard as dash_mod
+        app = dash_mod.create_dashboard_app(get_dashboard_context())
         runner = web.AppRunner(app)
         await runner.setup()
-        port = int(port_env)
-        site = web.TCPSite(runner, "0.0.0.0", port)
-        await site.start()
-        print(f"Health-check web server active on port {port}", flush=True)
+
+        explicit_port = os.getenv("PORT") or os.getenv("DASHBOARD_PORT")
+        candidate_ports = [int(explicit_port)] if explicit_port else list(range(8080, 8091))
+
+        bound_port = None
+        for port in candidate_ports:
+            try:
+                site = web.TCPSite(runner, "0.0.0.0", port)
+                await site.start()
+                bound_port = port
+                break
+            except OSError:
+                continue
+
+        if bound_port is not None:
+            _dashboard_runner = runner
+            dash_mod.set_active_dashboard_port(bound_port)
+            print(f"Web Dashboard & health server active on http://127.0.0.1:{bound_port}", flush=True)
+        else:
+            await runner.cleanup()
+            print("Web server notice: No free port available in range.", flush=True)
     except Exception as e:
         print(f"Web server notice: {e}", flush=True)
 
@@ -8557,6 +8646,168 @@ async def cmd_checklist(interaction: discord.Interaction, title: str = None, tas
 
 
 # ==============================================================================
+# OLYMPUS / CARL-BOT STYLE DASHBOARD COMMAND (/dashboard)
+# ==============================================================================
+def build_discord_dashboard_embed(guild: discord.Guild, magic_url: str, access_pin: str, base_url: str) -> discord.Embed:
+    an = get_antinuke_config(guild.id).get("enabled", False)
+    am = get_automod_config(guild.id).get("enabled", True)
+    lvl = get_leveling_config(guild.id).get("enabled", True)
+    gr = get_greet_config(guild.id).get("enabled", False)
+    bd = get_birthday_config(guild.id).get("enabled", True)
+    vc_cfg = get_stay_vc_config(guild.id)
+    rr_count = len(get_reaction_roles_config(guild.id))
+    cl_count = len(get_checklists_config(guild.id))
+    vc_obj = guild.voice_client
+    vc_status = f"🟢 In `#{vc_obj.channel.name}`" if (vc_obj and vc_obj.is_connected() and vc_obj.channel) else ("🟡 Standby" if vc_cfg.get("enabled") else "🔴 Off")
+
+    embed = discord.Embed(
+        title=f"🎛️ {guild.name} — Bot Control Center",
+        description=(
+            "Access the **Olympus × Carl-Bot Web Dashboard** to manage every module visually, or use the quick toggles below!\n\n"
+            f"🌐 **Web Dashboard URL:** {base_url}\n"
+            f"🔑 **One-Time Access Code:** `{access_pin}` *(valid 15 min)*\n"
+            f"⚡ **1-Click Login:** [Click here to open & auto-login]({magic_url})"
+        ),
+        color=discord.Color.from_rgb(255, 42, 85)
+    )
+    embed.add_field(
+        name="📡 Live Module Status",
+        value=(
+            f"• 🛡️ **Antinuke:** {'🟢 ON' if an else '🔴 OFF'}\n"
+            f"• 🤖 **AutoMod:** {'🟢 ON' if am else '🔴 OFF'}\n"
+            f"• 📈 **Leveling & VC XP:** {'🟢 ON' if lvl else '🔴 OFF'}\n"
+            f"• 🎨 **Welcome Cards:** {'🟢 ON' if gr else '🔴 OFF'}\n"
+            f"• 🎂 **Birthdays:** {'🟢 ON' if bd else '🔴 OFF'}\n"
+            f"• 🔊 **24/7 Voice:** {vc_status}\n"
+            f"• 🎭 **Reaction Roles:** `{rr_count}` panel(s) • 📋 **Checklists:** `{cl_count}`"
+        ),
+        inline=False
+    )
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    embed.set_footer(text="Private ephemeral session • Never share your 1-click login link")
+    return embed
+
+class DiscordDashboardView(discord.ui.View):
+    def __init__(self, guild: discord.Guild, author_id: int, magic_url: str, access_pin: str, base_url: str):
+        super().__init__(timeout=300.0)
+        self.guild = guild
+        self.author_id = author_id
+        self.magic_url = magic_url
+        self.access_pin = access_pin
+        self.base_url = base_url
+        self._build_items()
+
+    def _build_items(self):
+        self.clear_items()
+        self.add_item(discord.ui.Button(label="Open Web Dashboard", emoji="🌐", style=discord.ButtonStyle.link, url=self.magic_url, row=0))
+
+        an = get_antinuke_config(self.guild.id).get("enabled", False)
+        am = get_automod_config(self.guild.id).get("enabled", True)
+        lvl = get_leveling_config(self.guild.id).get("enabled", True)
+        gr = get_greet_config(self.guild.id).get("enabled", False)
+        bd = get_birthday_config(self.guild.id).get("enabled", True)
+
+        b_an = discord.ui.Button(label=f"Antinuke: {'ON' if an else 'OFF'}", emoji="🛡️", style=discord.ButtonStyle.success if an else discord.ButtonStyle.secondary, row=1)
+        b_an.callback = self._toggle_antinuke
+
+        b_am = discord.ui.Button(label=f"AutoMod: {'ON' if am else 'OFF'}", emoji="🤖", style=discord.ButtonStyle.success if am else discord.ButtonStyle.secondary, row=1)
+        b_am.callback = self._toggle_automod
+
+        b_lvl = discord.ui.Button(label=f"Leveling: {'ON' if lvl else 'OFF'}", emoji="📈", style=discord.ButtonStyle.success if lvl else discord.ButtonStyle.secondary, row=1)
+        b_lvl.callback = self._toggle_leveling
+
+        b_gr = discord.ui.Button(label=f"Welcome: {'ON' if gr else 'OFF'}", emoji="🎨", style=discord.ButtonStyle.success if gr else discord.ButtonStyle.secondary, row=2)
+        b_gr.callback = self._toggle_greet
+
+        b_bd = discord.ui.Button(label=f"Birthdays: {'ON' if bd else 'OFF'}", emoji="🎂", style=discord.ButtonStyle.success if bd else discord.ButtonStyle.secondary, row=2)
+        b_bd.callback = self._toggle_birthdays
+
+        b_ref = discord.ui.Button(label="Refresh", emoji="🔄", style=discord.ButtonStyle.primary, row=2)
+        b_ref.callback = self._refresh
+
+        for btn in (b_an, b_am, b_lvl, b_gr, b_bd, b_ref):
+            self.add_item(btn)
+
+    async def _guard(self, interaction: discord.Interaction, owner_only: bool = False) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("🔒 Open your own control panel with `/dashboard`.", ephemeral=True)
+            return False
+        if owner_only and not is_server_owner_or_extraowner(self.guild, interaction.user.id):
+            await interaction.response.send_message("🔒 Owner/Extraowner clearance required for this toggle.", ephemeral=True)
+            return False
+        return True
+
+    async def _update_msg(self, interaction: discord.Interaction):
+        self._build_items()
+        emb = build_discord_dashboard_embed(self.guild, self.magic_url, self.access_pin, self.base_url)
+        await interaction.response.edit_message(embed=emb, view=self)
+
+    async def _toggle_antinuke(self, interaction: discord.Interaction):
+        if not await self._guard(interaction, owner_only=True):
+            return
+        cur = get_antinuke_config(self.guild.id).get("enabled", False)
+        set_antinuke_config(self.guild.id, not cur)
+        await self._update_msg(interaction)
+
+    async def _toggle_automod(self, interaction: discord.Interaction):
+        if not await self._guard(interaction, owner_only=True):
+            return
+        cfg = get_automod_config(self.guild.id)
+        cfg["enabled"] = not cfg.get("enabled", True)
+        set_automod_config(self.guild.id, cfg)
+        await self._update_msg(interaction)
+
+    async def _toggle_leveling(self, interaction: discord.Interaction):
+        if not await self._guard(interaction, owner_only=True):
+            return
+        cfg = get_leveling_config(self.guild.id)
+        cfg["enabled"] = not cfg.get("enabled", True)
+        set_leveling_config(self.guild.id, cfg)
+        await self._update_msg(interaction)
+
+    async def _toggle_greet(self, interaction: discord.Interaction):
+        if not await self._guard(interaction):
+            return
+        cfg = get_greet_config(self.guild.id)
+        cfg["enabled"] = not cfg.get("enabled", False)
+        set_greet_config(self.guild.id, cfg)
+        await self._update_msg(interaction)
+
+    async def _toggle_birthdays(self, interaction: discord.Interaction):
+        if not await self._guard(interaction, owner_only=True):
+            return
+        cfg = get_birthday_config(self.guild.id)
+        cfg["enabled"] = not cfg.get("enabled", True)
+        set_birthday_config(self.guild.id, cfg)
+        await self._update_msg(interaction)
+
+    async def _refresh(self, interaction: discord.Interaction):
+        if not await self._guard(interaction):
+            return
+        await self._update_msg(interaction)
+
+@bot.tree.command(name="dashboard", description="Open the Olympus / Carl-Bot Web Dashboard link & live quick-control panel")
+async def cmd_dashboard(interaction: discord.Interaction):
+    if not interaction.guild:
+        await interaction.response.send_message("❌ Please run `/dashboard` inside a server.", ephemeral=True)
+        return
+    if not is_authorized_admin(interaction):
+        await interaction.response.send_message(
+            "🔒 **Access Denied**: Only the Server Owner, Extra Owners, Bot Admins, or Supreme Bot Owner can access the Dashboard.",
+            ephemeral=True
+        )
+        return
+
+    import dashboard as dash_mod
+    magic_url, access_pin, _ = dash_mod.issue_dashboard_login(interaction.user.id, interaction.guild_id)
+    base_url = dash_mod.get_dashboard_base_url()
+    embed = build_discord_dashboard_embed(interaction.guild, magic_url, access_pin, base_url)
+    view = DiscordDashboardView(interaction.guild, interaction.user.id, magic_url, access_pin, base_url)
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+# ==============================================================================
 # HELP COMMAND SYSTEM (/help with interactive category selection)
 # ==============================================================================
 def get_help_embed(category: str, guild: discord.Guild = None) -> discord.Embed:
@@ -8586,6 +8837,7 @@ def get_help_embed(category: str, guild: discord.Guild = None) -> discord.Embed:
             description="Manage bot administrators, Extra Owners, autoroles, and member formatting:",
             color=discord.Color.gold()
         )
+        embed.add_field(name="🎛️ /dashboard", value="Open the Olympus / Carl-Bot Web Control Dashboard link & quick module toggles.", inline=False)
         embed.add_field(name="👑 /extraowner set | remove | list", value="Designate or remove Extra Owners. Extra Owners share full bot authority with Server Owner.", inline=False)
         embed.add_field(name="🛡️ /admin add | remove | list", value="Authorize or revoke bot administrators in this server.", inline=False)
         embed.add_field(name="🎭 /autorole add | disable | status", value="Configure default role assigned to new human members.", inline=False)
@@ -8672,6 +8924,7 @@ def get_help_embed(category: str, guild: discord.Guild = None) -> discord.Embed:
                 "Welcome to the official **HELLFIRE CLUB Command Center**!\n"
                 "Use the interactive dropdown menu below to explore all commands by category.\n\n"
                 "📌 **Quick Summary:**\n"
+                "• 🎛️ **Web Control Dashboard:** Run `/dashboard` for the Olympus / Carl-Bot style visual Web UI\n"
                 "• 🛡️ **Security & Antinuke:** Real-time defense, Automod, Lockdowns, Whitelists\n"
                 "• 👑 **Administration:** Extra Owners, Bot Admins, Autoroles, Nicknames\n"
                 "• ⚖️ **Moderation & Logs:** Warns, Clears, Bans, Untimeout, Snipe, Audit\n"

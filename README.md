@@ -70,7 +70,9 @@ A feature-rich, high-performance Discord bot built with `discord.py` that provid
 - `/leveling setup [channel]`: Set level-up notification channel.
 - `/leveling toggle`: Enable or disable the leveling engine.
 
-### 🛡️ Moderation & Management
+### 🛡️ Moderation, Dashboard & Management
+- `/dashboard`: Open the **Olympus × Carl-Bot Web Control Dashboard** (`http://127.0.0.1:8080`) with 1-click magic login & in-Discord quick toggles.
+- `/checklist`: Create an interactive touchable checklist panel with persistent tick/untick buttons.
 - `/help`: Interactive dropdown menu with 6 modules.
 - `/unban`: Interactive selection menu listing all banned members.
 - `/join [channel]`: Connect bot to voice channel for 24/7 stay-in-VC mode.
