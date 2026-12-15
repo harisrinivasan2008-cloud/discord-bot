@@ -58,7 +58,8 @@ A feature-rich, high-performance Discord bot built with `discord.py` that provid
 - `/birthday remove`: Remove registered birthday.
 
 ### 🎭 Reaction Roles
-- `/reactionrole create [channel] [title] [description] [emoji1] [role1] ...`: Create an interactive reaction role panel.
+- `/reactionrole setup`: Open the Interactive Visual Builder (paginated channel picker, visual custom emoji dropdown + live reaction capture, filtered assignable roles, up to 20 roles).
+- `/reactionrole create [channel] [title] [description] [emoji1] [role1] ...`: Create a reaction role panel inline (or leave empty to launch the Visual Builder).
 - `/reactionrole add [message_id] [emoji] [role]`: Attach an emoji and role to any existing message.
 - `/reactionrole list`: View active reaction role messages.
 - `/reactionrole remove [message_id] [emoji]`: Delete reaction role mappings.

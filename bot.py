@@ -6,6 +6,7 @@ import asyncio
 import traceback
 import random
 import re
+import unicodedata
 import wave
 import struct
 import io
@@ -40,14 +41,15 @@ except Exception:
 
 # Configure logging for Discord gateway monitoring AFTER sys.stdout and sys.stderr are guaranteed valid
 try:
+    _log_handlers = [logging.StreamHandler(sys.stdout)]
+    _stdout_name = getattr(sys.stdout, "name", "")
+    if not _stdout_name or os.path.abspath(_stdout_name) != os.path.abspath(_LOG_FILE):
+        _log_handlers.append(logging.FileHandler(_LOG_FILE, encoding="utf-8"))
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
-        handlers=[
-            logging.StreamHandler(sys.stdout),
-            logging.FileHandler(_LOG_FILE, encoding="utf-8")
-        ]
+        handlers=_log_handlers
     )
 except Exception:
     pass
@@ -79,8 +81,6 @@ def ensure_single_instance():
             f.write(str(current_pid))
     except Exception as e:
         print(f"[Single Instance] Setup notice: {e}", flush=True)
-
-ensure_single_instance()
 
 # Initialize Opus for Discord voice connections
 if not discord.opus.is_loaded():
@@ -456,6 +456,25 @@ def is_exempt_from_leveling(member: discord.Member) -> bool:
     if member.guild_permissions.administrator:
         return True
     return False
+
+_SEARCH_SMALL_CAPS_TRANS = str.maketrans(
+    "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢғꜱᴋ",
+    "abcdefghijklmnopqrstuvwxyzfsk"
+)
+
+def fold_searchable_text(text: str) -> str:
+    """Normalize stylized Unicode fonts and small-caps characters for reliable ASCII searching."""
+    if not text:
+        return ""
+    normalized = unicodedata.normalize("NFKC", text)
+    return normalized.translate(_SEARCH_SMALL_CAPS_TRANS).lower()
+
+def is_separator_role_name(name: str) -> bool:
+    """Return True for visual divider/separator roles (e.g. '--------------------')."""
+    if not name:
+        return True
+    cleaned = re.sub(r"[\s\-_=~*#|─—–•·═.,:]+", "", name)
+    return len(cleaned) == 0
 
 # In-memory cooldowns for XP gains (Guild ID -> Member ID -> Timestamp)
 user_xp_cooldowns = defaultdict(dict)
@@ -5208,23 +5227,19 @@ async def autorole_autocomplete(interaction: discord.Interaction, current: str) 
         return []
 
     choices = []
-    current_lower = current.strip().lower()
+    current_folded = fold_searchable_text(current.strip())
 
     # Filter out divider roles, @everyone, and bot-managed roles
-    valid_roles = []
-    for r in guild.roles:
-        if r.is_default() or r.managed:
-            continue
-        cleaned = re.sub(r"[\s\-_=~*#|─—–•·═]+", "", r.name)
-        if len(cleaned) == 0:
-            continue
-        valid_roles.append(r)
+    valid_roles = [
+        r for r in guild.roles
+        if not r.is_default() and not r.managed and not is_separator_role_name(r.name)
+    ]
 
     # Sort roles from highest position to lowest
     valid_roles.sort(key=lambda r: r.position, reverse=True)
 
     for r in valid_roles:
-        if not current_lower or current_lower in r.name.lower():
+        if not current_folded or current_folded in fold_searchable_text(r.name):
             display_name = f"🏷️ {r.name}"[:100]
             choices.append(app_commands.Choice(name=display_name, value=str(r.id)))
             if len(choices) >= 25:
@@ -6715,22 +6730,40 @@ async def before_birthday_check_loop():
 
 
 # ==============================================================================
-# REACTION ROLES SYSTEM (/reactionrole create, /reactionrole add, /reactionrole list, /reactionrole remove)
+# REACTION ROLES SYSTEM (/reactionrole setup, create, add, list, remove)
 # ==============================================================================
 reactionrole_group = app_commands.Group(name="reactionrole", description="Self-assignable reaction roles system")
+
+# Active live reaction-tray capture waiters: prompt_msg_id -> metadata dict
+reactionrole_emoji_waiters = {}
+
+POPULAR_REACTION_EMOJIS = [
+    ("🔥", "fire"), ("👑", "crown"), ("⚔️", "sword"), ("🛡️", "shield"),
+    ("🎮", "gamer"), ("💎", "diamond"), ("⭐", "star"), ("❤️", "heart"),
+    ("💀", "skull"), ("🎉", "party"), ("♂️", "male"), ("♀️", "female"),
+    ("🔞", "18plus"), ("💻", "pc"), ("📱", "mobile"), ("🎂", "birthday"),
+    ("🏆", "trophy"), ("🌟", "sparkle"), ("🔔", "bell_ping"), ("🧿", "nazar"),
+    ("🩸", "blood"), ("😈", "devil"), ("🖤", "black_heart"), ("💜", "purple_heart"),
+    ("✅", "check")
+]
 
 def resolve_reaction_emoji(guild: discord.Guild, emoji_input: str):
     """
     Resolves any emoji representation (custom <:name:id>, custom name :name: or name,
-    emoji id, unicode shortcode like :fire:, or raw unicode) into:
+    emoji id, custom:<id>, std:<unicode>, unicode shortcode like :fire:, or raw unicode) into:
     (display_str, reaction_target)
-    - display_str: string formatted for embeds (<:name:id>, <a:name:id>, or raw unicode)
-    - reaction_target: discord.Emoji, discord.PartialEmoji, or unicode string accepted by add_reaction()
     """
     if not emoji_input:
         return None
 
     raw = emoji_input.strip()
+    if raw.startswith("custom:"):
+        raw = raw[len("custom:"):].strip()
+    elif raw.startswith("std:"):
+        raw = raw[len("std:"):].strip()
+
+    # Strip accidental autocomplete choice suffixes if pasted manually
+    raw = re.sub(r"\s*\((?:Animated\s+)?(?:Custom\s+)?Server Emoji\)$", "", raw, flags=re.IGNORECASE).strip()
 
     # 1. Full custom emoji format <:name:id> or <a:name:id>
     m = re.match(r"^<(?P<anim>a)?:(?P<name>[a-zA-Z0-9_]+):(?P<id>\d+)>$", raw)
@@ -6753,7 +6786,7 @@ def resolve_reaction_emoji(guild: discord.Guild, emoji_input: str):
         partial = discord.PartialEmoji(name="custom", id=e_id)
         return str(partial), partial
 
-    # 3. Custom emoji by name in guild or bot cache (e.g. ":pepe:" or "pepe")
+    # 3. Custom emoji by name in guild or bot cache (e.g. ":hellfire:" or "hellfire")
     clean_name = raw.strip(":")
     if guild:
         obj = discord.utils.find(lambda e: e.name.lower() == clean_name.lower(), guild.emojis)
@@ -6786,39 +6819,949 @@ def resolve_reaction_emoji(guild: discord.Guild, emoji_input: str):
 
     return None
 
+def get_reaction_role_channels(guild: discord.Guild, query: str = "") -> list[discord.TextChannel]:
+    """Return all server text/announcement channels sorted in UI sidebar order, searchable across fancy fonts."""
+    if not guild:
+        return []
+    channels = list(guild.text_channels)
+    channels.sort(key=lambda c: (c.category.position if c.category else -1, c.position, c.id))
+    q_folded = fold_searchable_text(query.strip())
+    if not q_folded:
+        return channels
+    filtered = []
+    for ch in channels:
+        cat_name = ch.category.name if ch.category else ""
+        if q_folded in fold_searchable_text(ch.name) or q_folded in fold_searchable_text(cat_name):
+            filtered.append(ch)
+    return filtered
+
+def resolve_reaction_channel(guild: discord.Guild, channel_input: str) -> discord.TextChannel | None:
+    if not guild or not channel_input:
+        return None
+    raw = channel_input.strip()
+    cleaned_id = raw.strip("<#> ")
+    if cleaned_id.isdigit():
+        ch = guild.get_channel(int(cleaned_id))
+        if isinstance(ch, discord.TextChannel):
+            return ch
+    q_folded = fold_searchable_text(raw.lstrip("#"))
+    exact = discord.utils.find(lambda c: fold_searchable_text(c.name) == q_folded, guild.text_channels)
+    if exact:
+        return exact
+    return discord.utils.find(lambda c: q_folded in fold_searchable_text(c.name), guild.text_channels)
+
+def get_reaction_role_assignable_roles(
+    guild: discord.Guild,
+    query: str = "",
+    include_above_bot: bool = False
+) -> list[discord.Role]:
+    """Return real server roles sorted top-to-bottom, excluding @everyone, managed bot roles, and divider lines."""
+    if not guild:
+        return []
+    bot_member = guild.me or guild.get_member(bot.user.id)
+    bot_top = bot_member.top_role if bot_member else None
+    q_folded = fold_searchable_text(query.strip().lstrip("@"))
+
+    result = []
+    for r in guild.roles:
+        if r.is_default() or r.managed or is_separator_role_name(r.name):
+            continue
+        if not include_above_bot and bot_top and r >= bot_top:
+            continue
+        if q_folded and q_folded not in fold_searchable_text(r.name):
+            continue
+        result.append(r)
+
+    result.sort(key=lambda r: r.position, reverse=True)
+    return result
+
+def resolve_reaction_role(guild: discord.Guild, role_input: str) -> discord.Role | None:
+    if not guild or not role_input:
+        return None
+    raw = role_input.strip()
+    cleaned_id = raw.strip("<@&> ")
+    if cleaned_id.isdigit():
+        r = guild.get_role(int(cleaned_id))
+        if r:
+            return r
+    q_folded = fold_searchable_text(raw.lstrip("@"))
+    exact = discord.utils.find(lambda r: not r.is_default() and fold_searchable_text(r.name) == q_folded, guild.roles)
+    if exact:
+        return exact
+    assignable = get_reaction_role_assignable_roles(guild, raw, include_above_bot=False)
+    if assignable:
+        return assignable[0]
+    all_matching = get_reaction_role_assignable_roles(guild, raw, include_above_bot=True)
+    return all_matching[0] if all_matching else None
+
+def parse_reaction_panel_color(color_input: str) -> discord.Color:
+    if not color_input:
+        return discord.Color.purple()
+    c = color_input.strip().lower().lstrip("#")
+    presets = {
+        "purple": discord.Color.purple(),
+        "hellfire": discord.Color.from_rgb(255, 30, 60),
+        "red": discord.Color.red(),
+        "crimson": discord.Color.dark_red(),
+        "blue": discord.Color.blue(),
+        "gold": discord.Color.gold(),
+        "green": discord.Color.green(),
+        "pink": discord.Color.from_rgb(255, 130, 180),
+        "black": discord.Color.from_rgb(20, 20, 24),
+    }
+    if c in presets:
+        return presets[c]
+    if re.fullmatch(r"[0-9a-f]{6}", c):
+        return discord.Color(int(c, 16))
+    return discord.Color.purple()
+
+def build_reaction_panel_embed(title: str, description: str, role_lines: list[str], color: discord.Color = None) -> discord.Embed:
+    body = f"{description}\n\n**React below to claim your roles:**\n" + ("\n".join(role_lines) if role_lines else "*No roles configured yet.*")
+    embed = discord.Embed(
+        title=title if title.startswith("🎭") else f"🎭 {title}",
+        description=body[:4000],
+        color=color or discord.Color.purple()
+    )
+    embed.set_footer(text="Click a reaction to get the role • Unreact to remove it")
+    return embed
+
+async def reaction_channel_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    guild = interaction.guild
+    if not guild:
+        return []
+    channels = get_reaction_role_channels(guild, current)
+    choices = []
+    for ch in channels[:25]:
+        cat_name = ch.category.name if ch.category else "No Category"
+        label = f"#{ch.name[:68]} [{cat_name[:24]}]"[:100]
+        choices.append(app_commands.Choice(name=label, value=str(ch.id)))
+    return choices
+
+async def reaction_role_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    guild = interaction.guild
+    if not guild:
+        return []
+    roles = get_reaction_role_assignable_roles(guild, current, include_above_bot=False)
+    choices = []
+    for r in roles[:25]:
+        choices.append(app_commands.Choice(name=f"🏷️ {r.name}"[:100], value=str(r.id)))
+    if not choices and current.strip():
+        higher = get_reaction_role_assignable_roles(guild, current, include_above_bot=True)
+        for r in higher[:25]:
+            choices.append(app_commands.Choice(name=f"⚠️ {r.name[:82]} (Above Bot)", value=str(r.id)))
+    return choices
+
 async def reaction_emoji_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
     choices = []
+    seen_values = set()
     guild = interaction.guild
     cur = current.strip().lower().strip(":")
 
     if guild:
+        guild_limit = 25 if cur else 15
         for em in guild.emojis:
+            if not getattr(em, "available", True):
+                continue
             if not cur or cur in em.name.lower():
-                choices.append(app_commands.Choice(name=f":{em.name}: (Server Emoji)", value=str(em)))
-                if len(choices) >= 15:
-                    break
+                prefix = "🎞️" if em.animated else "🖼️"
+                tag = "Animated" if em.animated else "Server Emoji"
+                val = str(em)
+                if val not in seen_values:
+                    seen_values.add(val)
+                    choices.append(app_commands.Choice(name=f"{prefix} :{em.name}: ({tag})"[:100], value=val))
+                    if len(choices) >= guild_limit:
+                        break
 
-    common_emojis = [
-        ("🎮", "gamer"), ("🔥", "fire"), ("⭐", "star"), ("👑", "crown"),
-        ("💎", "diamond"), ("🎉", "party"), ("✅", "check"), ("❤️", "heart"),
-        ("📢", "announcement"), ("🔴", "red"), ("🔵", "blue"), ("🟢", "green"),
-        ("🟡", "yellow"), ("🟣", "purple"), ("🛡️", "shield"), ("⚔️", "sword")
-    ]
-    for icon, label in common_emojis:
+    for icon, label in POPULAR_REACTION_EMOJIS:
         if len(choices) >= 25:
             break
         if not cur or cur in label or cur in icon:
-            choices.append(app_commands.Choice(name=f"{icon} :{label}:", value=icon))
+            if icon not in seen_values:
+                seen_values.add(icon)
+                choices.append(app_commands.Choice(name=f"{icon} :{label}:", value=icon))
+
+    if cur and len(choices) < 25:
+        for ch, data in emoji.EMOJI_DATA.items():
+            if len(choices) >= 25:
+                break
+            en_name = data.get("en", "")
+            if "_skin_tone" in en_name:
+                continue
+            if cur in en_name.lower() and ch not in seen_values:
+                seen_values.add(ch)
+                choices.append(app_commands.Choice(name=f"{ch} {en_name}"[:100], value=ch))
 
     return choices[:25]
 
-@reactionrole_group.command(name="create", description="Create a reaction role message in a channel with up to 6 roles")
+async def reaction_panel_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    guild = interaction.guild
+    if not guild:
+        return []
+    rr_config = get_reaction_roles_config(guild.id)
+    cur = current.strip().lower()
+    choices = []
+    for msg_id, data in rr_config.items():
+        ch = guild.get_channel(data.get("channel_id"))
+        ch_name = f"#{ch.name}" if ch else f"ch:{data.get('channel_id')}"
+        title = data.get("title") or "Reaction Role Panel"
+        count = len(data.get("roles", {}))
+        label = f"{title[:40]} ({count} roles) • {ch_name[:22]} • ID:{msg_id}"[:100]
+        if not cur or cur in msg_id.lower() or cur in fold_searchable_text(title) or cur in fold_searchable_text(ch_name):
+            choices.append(app_commands.Choice(name=label, value=str(msg_id)))
+            if len(choices) >= 25:
+                break
+    return choices
+
+async def reaction_panel_emoji_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    guild = interaction.guild
+    if not guild:
+        return []
+    msg_id = str(getattr(interaction.namespace, "message_id", "") or "").strip()
+    rr_config = get_reaction_roles_config(guild.id)
+    panel = rr_config.get(msg_id)
+    if not panel:
+        return await reaction_emoji_autocomplete(interaction, current)
+    cur = current.strip().lower()
+    choices = []
+    for em_str, r_id in panel.get("roles", {}).items():
+        ro = guild.get_role(r_id)
+        role_label = ro.name if ro else str(r_id)
+        if not cur or cur in em_str.lower() or cur in fold_searchable_text(role_label):
+            choices.append(app_commands.Choice(name=f"{em_str} -> @{role_label}"[:100], value=em_str))
+            if len(choices) >= 25:
+                break
+    return choices
+
+class ReactionRoleMetaModal(discord.ui.Modal, title="✏️ Customize Reaction Role Panel"):
+    panel_title = discord.ui.TextInput(
+        label="Panel Title",
+        placeholder="e.g. GRAB YOUR ROLES",
+        max_length=150,
+        required=True
+    )
+    panel_description = discord.ui.TextInput(
+        label="Description / Instructions",
+        style=discord.TextStyle.paragraph,
+        placeholder="e.g. React below to pick your ping, gender, and gaming roles!",
+        max_length=1500,
+        required=True
+    )
+    panel_color = discord.ui.TextInput(
+        label="Embed Color (purple, hellfire, red, blue, #hex)",
+        placeholder="purple",
+        max_length=25,
+        required=False
+    )
+
+    def __init__(self, builder_view):
+        super().__init__()
+        self.builder_view = builder_view
+        self.panel_title.default = builder_view.panel_title[:150]
+        self.panel_description.default = builder_view.panel_description[:1500]
+        self.panel_color.default = builder_view.color_name[:25]
+
+    async def on_submit(self, interaction: discord.Interaction):
+        self.builder_view.panel_title = self.panel_title.value.strip() or "Reaction Roles"
+        self.builder_view.panel_description = self.panel_description.value.strip() or "React below to claim your roles!"
+        col_str = (self.panel_color.value or "purple").strip()
+        self.builder_view.color_name = col_str
+        self.builder_view.panel_color = parse_reaction_panel_color(col_str)
+        self.builder_view.status_note = "✅ Panel title, description & color updated."
+        self.builder_view.builder_interaction = interaction
+        await interaction.response.edit_message(embed=self.builder_view.build_embed(), view=self.builder_view)
+
+class ReactionRoleSearchModal(discord.ui.Modal, title="🔍 Search Filter / Direct Emoji"):
+    search_input = discord.ui.TextInput(
+        label="Filter Channels, Roles & Emojis (blank = clear)",
+        placeholder="e.g. male, official, bot, hellgurl (leave empty to show all)",
+        max_length=80,
+        required=False
+    )
+    direct_emoji = discord.ui.TextInput(
+        label="OR Paste Any Emoji Directly (optional)",
+        placeholder="e.g. 🔥, 💀, :hellfire:, or leave blank",
+        max_length=120,
+        required=False
+    )
+
+    def __init__(self, builder_view):
+        super().__init__()
+        self.builder_view = builder_view
+        if builder_view.search_query:
+            self.search_input.default = builder_view.search_query[:80]
+
+    async def on_submit(self, interaction: discord.Interaction):
+        new_query = (self.search_input.value or "").strip()
+        if new_query != self.builder_view.search_query:
+            self.builder_view.search_query = new_query
+            self.builder_view.ch_page = 0
+            self.builder_view.emoji_page = 0
+            self.builder_view.role_page = 0
+
+        em_raw = (self.direct_emoji.value or "").strip()
+        note_parts = []
+        if new_query:
+            note_parts.append(f"🔍 Filtered by `{new_query}`")
+        else:
+            note_parts.append("🔄 Filter cleared — showing all items")
+
+        if em_raw:
+            res = resolve_reaction_emoji(interaction.guild, em_raw)
+            if res:
+                self.builder_view.pending_emoji_display, self.builder_view.pending_emoji_obj = res
+                note_parts.append(f"Staged emoji {self.builder_view.pending_emoji_display}")
+            else:
+                note_parts.append(f"❌ Could not recognize emoji `{em_raw}`")
+
+        self.builder_view.status_note = " • ".join(note_parts)
+        self.builder_view.builder_interaction = interaction
+        self.builder_view.rebuild_components()
+        await interaction.response.edit_message(embed=self.builder_view.build_embed(), view=self.builder_view)
+
+class ReactionRoleBuilderView(discord.ui.View):
+    def __init__(
+        self,
+        guild: discord.Guild,
+        author_id: int,
+        initial_channel: discord.TextChannel = None,
+        initial_title: str = "Reaction Roles",
+        initial_description: str = "React below to claim or remove your roles!",
+        initial_emoji_res=None,
+        initial_role: discord.Role = None
+    ):
+        super().__init__(timeout=600.0)
+        self.guild = guild
+        self.author_id = author_id
+        self.builder_interaction: discord.Interaction | None = None
+        self.target_channel: discord.TextChannel | None = initial_channel
+        self.panel_title: str = initial_title or "Reaction Roles"
+        self.panel_description: str = initial_description or "React below to claim or remove your roles!"
+        self.color_name: str = "purple"
+        self.panel_color: discord.Color = discord.Color.purple()
+
+        self.pairs: list[tuple[str, object, discord.Role]] = []
+        self.pending_emoji_display: str | None = initial_emoji_res[0] if initial_emoji_res else None
+        self.pending_emoji_obj = initial_emoji_res[1] if initial_emoji_res else None
+        self.pending_role: discord.Role | None = initial_role
+
+        self.search_query: str = ""
+        self.ch_page: int = 0
+        self.emoji_page: int = 0
+        self.role_page: int = 0
+        self.status_note: str = "Pick a Channel, Emoji (visual icons shown!), and Role, then click ➕ Add Pair."
+
+        if not self.target_channel:
+            all_ch = get_reaction_role_channels(guild)
+            if all_ch:
+                self.target_channel = all_ch[0]
+
+        self.rebuild_components()
+
+    def _get_emoji_pages(self) -> tuple[list[discord.SelectOption], int]:
+        q_folded = fold_searchable_text(self.search_query)
+        custom_emojis = [
+            em for em in self.guild.emojis
+            if getattr(em, "available", True) and (not q_folded or q_folded in fold_searchable_text(em.name))
+        ]
+        std_matches = [
+            (icon, lbl) for icon, lbl in POPULAR_REACTION_EMOJIS
+            if not q_folded or q_folded in lbl or q_folded in icon
+        ]
+
+        # When filtering or few server emojis, combine onto unified pages cleanly
+        if q_folded or not custom_emojis:
+            opts = []
+            seen_vals = set()
+            for em in custom_emojis:
+                val = f"custom:{em.id}"
+                if val in seen_vals:
+                    continue
+                seen_vals.add(val)
+                opts.append(discord.SelectOption(
+                    label=em.name[:100],
+                    value=val,
+                    description=("Animated Server Emoji" if em.animated else "Custom Server Emoji")[:100],
+                    emoji=em,
+                    default=(self.pending_emoji_display == str(em))
+                ))
+            for icon, lbl in std_matches:
+                val = f"std:{icon}"
+                if val in seen_vals:
+                    continue
+                seen_vals.add(val)
+                opts.append(discord.SelectOption(
+                    label=f":{lbl}:"[:100],
+                    value=val,
+                    description="Standard Discord Emoji",
+                    emoji=icon,
+                    default=(self.pending_emoji_display == icon)
+                ))
+            if not opts:
+                return [discord.SelectOption(label="No matching emojis found (use Search to clear)", value="__none__", default=True)], 1
+            total_pages = max(1, (len(opts) + 24) // 25)
+            self.emoji_page %= total_pages
+            chunk = opts[self.emoji_page * 25 : (self.emoji_page + 1) * 25]
+            return chunk, total_pages
+
+        # Paginate all server emojis (25/page) + 1 final page of Popular Standard Emojis
+        custom_pages = max(1, (len(custom_emojis) + 24) // 25)
+        total_pages = custom_pages + 1
+        self.emoji_page %= total_pages
+
+        if self.emoji_page < custom_pages:
+            slice_ems = custom_emojis[self.emoji_page * 25 : (self.emoji_page + 1) * 25]
+            opts = [
+                discord.SelectOption(
+                    label=em.name[:100],
+                    value=f"custom:{em.id}",
+                    description=("Animated Server Emoji • Click to stage" if em.animated else "Custom Server Emoji • Click to stage")[:100],
+                    emoji=em,
+                    default=(self.pending_emoji_display == str(em))
+                )
+                for em in slice_ems
+            ]
+            return opts, total_pages
+
+        # Last page: Popular Standard Emojis
+        opts = [
+            discord.SelectOption(
+                label=f":{lbl}:"[:100],
+                value=f"std:{icon}",
+                description="Standard Unicode Emoji • Click to stage",
+                emoji=icon,
+                default=(self.pending_emoji_display == icon)
+            )
+            for icon, lbl in POPULAR_REACTION_EMOJIS[:25]
+        ]
+        return opts, total_pages
+
+    def rebuild_components(self):
+        self.clear_items()
+        bot_member = self.guild.me or self.guild.get_member(bot.user.id)
+
+        # --- Row 0: Target Channel Selector (25/page across ALL text & announcement channels) ---
+        channels = get_reaction_role_channels(self.guild, self.search_query)
+        ch_total_pages = max(1, (len(channels) + 24) // 25)
+        self.ch_page %= ch_total_pages
+        ch_slice = channels[self.ch_page * 25 : (self.ch_page + 1) * 25]
+
+        ch_options = []
+        default_marked = False
+        for ch in ch_slice:
+            cat_name = ch.category.name if ch.category else "No Category"
+            perms = ch.permissions_for(bot_member) if bot_member else None
+            perm_warn = ""
+            if perms and (not perms.send_messages or not perms.add_reactions):
+                perm_warn = "⚠️ Missing Send/React perms • "
+            ch_kind = "📢 Announcement" if ch.type == discord.ChannelType.news else "💬 Text"
+            is_def = bool(self.target_channel and ch.id == self.target_channel.id and not default_marked)
+            if is_def:
+                default_marked = True
+            ch_options.append(discord.SelectOption(
+                label=f"#{ch.name}"[:100],
+                value=str(ch.id),
+                description=f"{perm_warn}{ch_kind} • {cat_name}"[:100],
+                default=is_def
+            ))
+        if not ch_options:
+            ch_options = [discord.SelectOption(label="No matching channels found", value="__none__", default=True)]
+
+        ch_placeholder = f"📢 Step 1 • Channel (Page {self.ch_page + 1}/{ch_total_pages}, {len(channels)} total)"[:150]
+        ch_select = discord.ui.Select(placeholder=ch_placeholder, min_values=1, max_values=1, options=ch_options, row=0)
+        ch_select.callback = self._on_channel_select
+        self.add_item(ch_select)
+
+        # --- Row 1: Visual Emoji Selector (REAL emoji graphics rendered directly in dropdown!) ---
+        em_options, em_total_pages = self._get_emoji_pages()
+        em_mode = "Standard Emojis" if (not self.search_query and self.emoji_page == em_total_pages - 1 and em_total_pages > 1) else "Visual Server Emojis"
+        em_placeholder = f"🎭 Step 2 • Pick Emoji • {em_mode} (Page {self.emoji_page + 1}/{em_total_pages})"[:150]
+        em_select = discord.ui.Select(placeholder=em_placeholder, min_values=1, max_values=1, options=em_options, row=1)
+        em_select.callback = self._on_emoji_select
+        self.add_item(em_select)
+
+        # --- Row 2: Assignable Role Selector (Dividers, @everyone, Managed & Higher Roles Filtered!) ---
+        roles = get_reaction_role_assignable_roles(self.guild, self.search_query, include_above_bot=False)
+        role_total_pages = max(1, (len(roles) + 24) // 25)
+        self.role_page %= role_total_pages
+        role_slice = roles[self.role_page * 25 : (self.role_page + 1) * 25]
+
+        role_options = []
+        r_def_marked = False
+        for r in role_slice:
+            is_def = bool(self.pending_role and r.id == self.pending_role.id and not r_def_marked)
+            if is_def:
+                r_def_marked = True
+            role_options.append(discord.SelectOption(
+                label=r.name[:100],
+                value=str(r.id),
+                description=f"Assignable Role • Hierarchy Pos #{r.position}"[:100],
+                default=is_def
+            ))
+        if not role_options:
+            role_options = [discord.SelectOption(label="No assignable roles found (check Bot Role / Search)", value="__none__", default=True)]
+
+        role_placeholder = f"🏷️ Step 3 • Pick Role (Page {self.role_page + 1}/{role_total_pages}, {len(roles)} assignable)"[:150]
+        role_select = discord.ui.Select(placeholder=role_placeholder, min_values=1, max_values=1, options=role_options, row=2)
+        role_select.callback = self._on_role_select
+        self.add_item(role_select)
+
+        # --- Row 3: Pagination, Live Reaction Capture, & Search/Paste ---
+        btn_ch_page = discord.ui.Button(
+            label=f"Ch {self.ch_page + 1}/{ch_total_pages}",
+            emoji="📢",
+            style=discord.ButtonStyle.secondary,
+            disabled=(ch_total_pages <= 1),
+            row=3
+        )
+        btn_ch_page.callback = self._on_next_channel_page
+
+        btn_em_page = discord.ui.Button(
+            label=f"Emojis {self.emoji_page + 1}/{em_total_pages}",
+            emoji="🎨",
+            style=discord.ButtonStyle.secondary,
+            disabled=(em_total_pages <= 1),
+            row=3
+        )
+        btn_em_page.callback = self._on_next_emoji_page
+
+        btn_role_page = discord.ui.Button(
+            label=f"Roles {self.role_page + 1}/{role_total_pages}",
+            emoji="🏷️",
+            style=discord.ButtonStyle.secondary,
+            disabled=(role_total_pages <= 1),
+            row=3
+        )
+        btn_role_page.callback = self._on_next_role_page
+
+        btn_react_capture = discord.ui.Button(
+            label="React Emoji",
+            emoji="👆",
+            style=discord.ButtonStyle.primary,
+            row=3
+        )
+        btn_react_capture.callback = self._on_capture_reaction
+
+        btn_search = discord.ui.Button(
+            label="Filter/Clear" if self.search_query else "Search/Paste",
+            emoji="🔍",
+            style=discord.ButtonStyle.primary if self.search_query else discord.ButtonStyle.secondary,
+            row=3
+        )
+        btn_search.callback = self._on_search_modal
+
+        for b in (btn_ch_page, btn_em_page, btn_role_page, btn_react_capture, btn_search):
+            self.add_item(b)
+
+        # --- Row 4: Add Pair, Edit Meta, Undo, Post Panel, Close ---
+        ready_to_stage_add = bool(self.pending_emoji_display and self.pending_role)
+        btn_add_pair = discord.ui.Button(
+            label="Add Pair",
+            emoji="➕",
+            style=discord.ButtonStyle.success if ready_to_stage_add else discord.ButtonStyle.secondary,
+            row=4
+        )
+        btn_add_pair.callback = self._on_add_pair
+
+        btn_meta = discord.ui.Button(
+            label="Title/Desc",
+            emoji="✏️",
+            style=discord.ButtonStyle.secondary,
+            row=4
+        )
+        btn_meta.callback = self._on_edit_meta
+
+        btn_undo = discord.ui.Button(
+            label="Undo Pair",
+            emoji="🗑️",
+            style=discord.ButtonStyle.secondary,
+            disabled=(len(self.pairs) == 0),
+            row=4
+        )
+        btn_undo.callback = self._on_undo_pair
+
+        can_post = bool(self.target_channel and (len(self.pairs) > 0 or ready_to_stage_add))
+        btn_post = discord.ui.Button(
+            label=f"Post Panel ({len(self.pairs) + (1 if len(self.pairs) == 0 and ready_to_stage_add else 0)})",
+            emoji="🚀",
+            style=discord.ButtonStyle.success if can_post else discord.ButtonStyle.secondary,
+            row=4
+        )
+        btn_post.callback = self._on_post_panel
+
+        btn_close = discord.ui.Button(
+            label="Close",
+            emoji="✖️",
+            style=discord.ButtonStyle.danger,
+            row=4
+        )
+        btn_close.callback = self._on_close
+
+        for b in (btn_add_pair, btn_meta, btn_undo, btn_post, btn_close):
+            self.add_item(b)
+
+    def build_embed(self, status: str = None) -> discord.Embed:
+        bot_member = self.guild.me or self.guild.get_member(bot.user.id)
+        bot_top = bot_member.top_role.mention if bot_member and bot_member.top_role else "Unknown"
+        all_channels = get_reaction_role_channels(self.guild)
+        all_assignable = get_reaction_role_assignable_roles(self.guild, include_above_bot=False)
+
+        embed = discord.Embed(
+            title="🎭 Interactive Visual Reaction Role Builder",
+            description=(
+                f"**Panel Title:** `{self.panel_title}`\n"
+                f"**Description:** {self.panel_description[:300]}\n"
+                f"**Target Channel:** {self.target_channel.mention if self.target_channel else '*Not selected*'}"
+            ),
+            color=self.panel_color
+        )
+
+        # Staged Pair
+        staged_em = self.pending_emoji_display if self.pending_emoji_display else "*Pick from Emoji menu or click `👆 React Emoji`*"
+        staged_role = self.pending_role.mention if self.pending_role else "*Pick from Role menu below*"
+        embed.add_field(
+            name="⚡ Next Emoji + Role Pair (Staged)",
+            value=f"• **Emoji:** {staged_em}\n• **Role:** {staged_role}",
+            inline=False
+        )
+
+        # Added Pairs
+        if self.pairs:
+            pair_lines = [f"`{idx}.` {em_disp} ➔ {ro.mention}" for idx, (em_disp, _, ro) in enumerate(self.pairs, 1)]
+            embed.add_field(
+                name=f"📌 Added Role Mappings ({len(self.pairs)}/20)",
+                value="\n".join(pair_lines)[:1024],
+                inline=False
+            )
+        else:
+            embed.add_field(
+                name="📌 Added Role Mappings (0/20)",
+                value="*No pairs added yet. Select an Emoji + Role and click `➕ Add Pair` (up to 20 per panel).*",
+                inline=False
+            )
+
+        note_text = status or self.status_note
+        if self.search_query:
+            note_text = f"🔍 **Active Filter:** `{self.search_query}` *(click Filter/Clear & submit blank to reset)*\n{note_text}"
+        embed.add_field(name="ℹ️ Status & Controls", value=note_text[:1024], inline=False)
+
+        embed.set_footer(
+            text=f"Bot Top Role: @{bot_member.top_role.name if bot_member else '?'} • {len(all_channels)} Channels • {len(self.guild.emojis)} Custom Emojis • {len(all_assignable)} Assignable Roles (dividers & bot roles hidden)"
+        )
+        return embed
+
+    async def _guard_owner(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("🔒 Only the person who opened this builder can control it.", ephemeral=True)
+            return False
+        self.builder_interaction = interaction
+        return True
+
+    async def _on_channel_select(self, interaction: discord.Interaction):
+        if not await self._guard_owner(interaction):
+            return
+        val = interaction.data["values"][0]
+        if val != "__none__" and val.isdigit():
+            ch = self.guild.get_channel(int(val))
+            if isinstance(ch, discord.TextChannel):
+                self.target_channel = ch
+                self.status_note = f"✅ Target channel set to {ch.mention}."
+        self.rebuild_components()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_emoji_select(self, interaction: discord.Interaction):
+        if not await self._guard_owner(interaction):
+            return
+        val = interaction.data["values"][0]
+        if val != "__none__":
+            res = resolve_reaction_emoji(self.guild, val)
+            if res:
+                self.pending_emoji_display, self.pending_emoji_obj = res
+                self.status_note = f"✅ Staged emoji {self.pending_emoji_display}. Select a role and click ➕ Add Pair!"
+        self.rebuild_components()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_role_select(self, interaction: discord.Interaction):
+        if not await self._guard_owner(interaction):
+            return
+        val = interaction.data["values"][0]
+        if val != "__none__" and val.isdigit():
+            ro = self.guild.get_role(int(val))
+            if ro:
+                self.pending_role = ro
+                self.status_note = f"✅ Staged role {ro.mention}. Click ➕ Add Pair to add it to the panel!"
+        self.rebuild_components()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_next_channel_page(self, interaction: discord.Interaction):
+        if not await self._guard_owner(interaction):
+            return
+        self.ch_page += 1
+        self.status_note = "📢 Switched channel page."
+        self.rebuild_components()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_next_emoji_page(self, interaction: discord.Interaction):
+        if not await self._guard_owner(interaction):
+            return
+        self.emoji_page += 1
+        self.status_note = "🎨 Switched emoji page."
+        self.rebuild_components()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_next_role_page(self, interaction: discord.Interaction):
+        if not await self._guard_owner(interaction):
+            return
+        self.role_page += 1
+        self.status_note = "🏷️ Switched assignable role page."
+        self.rebuild_components()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_capture_reaction(self, interaction: discord.Interaction):
+        if not await self._guard_owner(interaction):
+            return
+        if not interaction.channel:
+            await interaction.response.send_message("❌ Cannot open reaction capture in this context.", ephemeral=True)
+            return
+
+        self.status_note = "👆 **Waiting for your reaction!** Open Discord's Emoji Picker on the prompt message posted in chat."
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+        try:
+            prompt_msg = await interaction.channel.send(
+                f"🎯 {interaction.user.mention}, **react to THIS message** with any emoji (custom server emoji or standard emoji) to pick it! *(Auto-cancels in 45s)*"
+            )
+        except Exception as e:
+            self.status_note = f"❌ Could not send reaction prompt in this channel: {e}"
+            await interaction.edit_original_response(embed=self.build_embed(), view=self)
+            return
+
+        # Cancel any previous capture message from the same user
+        for mid, w in list(reactionrole_emoji_waiters.items()):
+            if w.get("user_id") == self.author_id:
+                reactionrole_emoji_waiters.pop(mid, None)
+
+        reactionrole_emoji_waiters[prompt_msg.id] = {
+            "user_id": self.author_id,
+            "guild_id": self.guild.id,
+            "view": self,
+            "interaction": interaction,
+            "channel": interaction.channel,
+            "message": prompt_msg,
+        }
+
+        async def _expire_waiter(msg_obj: discord.Message):
+            await asyncio.sleep(45)
+            waiter = reactionrole_emoji_waiters.pop(msg_obj.id, None)
+            if waiter:
+                try:
+                    await msg_obj.delete()
+                except Exception:
+                    pass
+                self.status_note = "⏰ Reaction capture timed out. Pick from the Visual Emoji dropdown or click 👆 React Emoji again."
+                try:
+                    await waiter["interaction"].edit_original_response(embed=self.build_embed(), view=self)
+                except Exception:
+                    pass
+
+        asyncio.create_task(_expire_waiter(prompt_msg))
+
+    async def _on_search_modal(self, interaction: discord.Interaction):
+        if not await self._guard_owner(interaction):
+            return
+        await interaction.response.send_modal(ReactionRoleSearchModal(self))
+
+    async def _on_edit_meta(self, interaction: discord.Interaction):
+        if not await self._guard_owner(interaction):
+            return
+        await interaction.response.send_modal(ReactionRoleMetaModal(self))
+
+    async def _on_add_pair(self, interaction: discord.Interaction):
+        if not await self._guard_owner(interaction):
+            return
+        if not self.pending_emoji_display or not self.pending_role:
+            await interaction.response.send_message(
+                "⚠️ Select **both** an Emoji (from the Emoji menu or `👆 React Emoji`) **and** a Role first!",
+                ephemeral=True
+            )
+            return
+        if len(self.pairs) >= 20:
+            await interaction.response.send_message("❌ Discord allows at most **20 reactions** per message.", ephemeral=True)
+            return
+
+        bot_member = self.guild.me or self.guild.get_member(bot.user.id)
+        if self.pending_role.managed or self.pending_role.is_default():
+            await interaction.response.send_message(f"❌ **{self.pending_role.name}** is managed by Discord and cannot be manually assigned.", ephemeral=True)
+            return
+        if bot_member and self.pending_role >= bot_member.top_role:
+            await interaction.response.send_message(
+                f"❌ Hierarchy error: Move my role (`{bot_member.top_role.name}`) above **{self.pending_role.name}** in Server Settings -> Roles.",
+                ephemeral=True
+            )
+            return
+
+        for ex_disp, _, _ in self.pairs:
+            if ex_disp == self.pending_emoji_display:
+                await interaction.response.send_message(f"⚠️ Emoji {ex_disp} is already added to this panel! Pick a different emoji.", ephemeral=True)
+                return
+
+        self.pairs.append((self.pending_emoji_display, self.pending_emoji_obj, self.pending_role))
+        added_disp, added_role = self.pending_emoji_display, self.pending_role
+        self.pending_emoji_display = None
+        self.pending_emoji_obj = None
+        self.pending_role = None
+        self.status_note = f"✅ Added {added_disp} ➔ {added_role.mention}! Add more pairs or click 🚀 Post Panel."
+        self.rebuild_components()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_undo_pair(self, interaction: discord.Interaction):
+        if not await self._guard_owner(interaction):
+            return
+        if self.pairs:
+            rem_disp, _, rem_role = self.pairs.pop()
+            self.status_note = f"🗑️ Removed {rem_disp} ➔ {rem_role.mention}."
+        self.rebuild_components()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_post_panel(self, interaction: discord.Interaction):
+        if not await self._guard_owner(interaction):
+            return
+
+        if not self.target_channel:
+            await interaction.response.send_message("⚠️ Please select a Target Channel first!", ephemeral=True)
+            return
+
+        # Convenience: auto-commit staged pair if user staged 1 pair and clicked Post directly
+        if not self.pairs and self.pending_emoji_display and self.pending_role:
+            bot_member = self.guild.me or self.guild.get_member(bot.user.id)
+            if self.pending_role.managed or self.pending_role.is_default() or (bot_member and self.pending_role >= bot_member.top_role):
+                await interaction.response.send_message(f"❌ Cannot assign **{self.pending_role.name}** due to hierarchy or managed role restrictions.", ephemeral=True)
+                return
+            self.pairs.append((self.pending_emoji_display, self.pending_emoji_obj, self.pending_role))
+            self.pending_emoji_display = None
+            self.pending_emoji_obj = None
+            self.pending_role = None
+
+        if not self.pairs:
+            await interaction.response.send_message("⚠️ Add at least one Emoji + Role pair first before posting!", ephemeral=True)
+            return
+
+        bot_member = self.guild.me or self.guild.get_member(bot.user.id)
+        if bot_member:
+            perms = self.target_channel.permissions_for(bot_member)
+            if not perms.send_messages or not perms.embed_links or not perms.add_reactions:
+                await interaction.response.send_message(
+                    f"❌ I need **Send Messages**, **Embed Links**, and **Add Reactions** permissions in {self.target_channel.mention}.",
+                    ephemeral=True
+                )
+                return
+
+        await interaction.response.defer()
+
+        role_lines = [f"• {disp} ➔ {ro.mention}" for disp, _, ro in self.pairs]
+        roles_map = {disp: ro.id for disp, _, ro in self.pairs}
+        final_embed = build_reaction_panel_embed(self.panel_title, self.panel_description, role_lines, self.panel_color)
+
+        try:
+            msg = await self.target_channel.send(embed=final_embed)
+        except Exception as e:
+            await interaction.followup.send(f"❌ Failed to send panel in {self.target_channel.mention}: {e}", ephemeral=True)
+            return
+
+        failed_reactions = []
+        for disp, reaction_obj, _ in self.pairs:
+            try:
+                await msg.add_reaction(reaction_obj)
+                await asyncio.sleep(0.3)
+            except Exception as e:
+                print(f"[Reaction Role] Warning: could not add reaction {disp}: {e}", flush=True)
+                failed_reactions.append(disp)
+
+        rr_config = get_reaction_roles_config(self.guild.id)
+        rr_config[str(msg.id)] = {
+            "channel_id": self.target_channel.id,
+            "guild_id": self.guild.id,
+            "title": self.panel_title,
+            "description": self.panel_description,
+            "roles": roles_map
+        }
+        set_reaction_roles_config(self.guild.id, rr_config)
+
+        # Clean up any active reaction capture waiter for this user
+        for mid, w in list(reactionrole_emoji_waiters.items()):
+            if w.get("user_id") == self.author_id:
+                reactionrole_emoji_waiters.pop(mid, None)
+                try:
+                    await w["message"].delete()
+                except Exception:
+                    pass
+
+        for item in self.children:
+            item.disabled = True
+
+        done_embed = discord.Embed(
+            title="✅ Reaction Role Panel Published!",
+            description=(
+                f"**Channel:** {self.target_channel.mention}\n"
+                f"**Message ID:** `{msg.id}` • [🔗 Jump to Panel]({msg.jump_url})\n"
+                f"**Roles Added:** {len(self.pairs)}\n\n" + "\n".join(role_lines)[:1500]
+            ),
+            color=discord.Color.green()
+        )
+        if failed_reactions:
+            done_embed.add_field(
+                name="⚠️ Reaction Warning",
+                value=f"Could not auto-add reaction(s): {', '.join(failed_reactions)}. Make sure those emojis belong to a server the bot is in.",
+                inline=False
+            )
+        await interaction.edit_original_response(embed=done_embed, view=self)
+        self.stop()
+
+    async def _on_close(self, interaction: discord.Interaction):
+        if not await self._guard_owner(interaction):
+            return
+        for mid, w in list(reactionrole_emoji_waiters.items()):
+            if w.get("user_id") == self.author_id:
+                reactionrole_emoji_waiters.pop(mid, None)
+                try:
+                    await w["message"].delete()
+                except Exception:
+                    pass
+        for item in self.children:
+            item.disabled = True
+        closed_embed = discord.Embed(title="✖️ Reaction Role Builder Closed", description="No panel was posted.", color=discord.Color.dark_grey())
+        await interaction.response.edit_message(embed=closed_embed, view=self)
+        self.stop()
+
+@reactionrole_group.command(name="setup", description="Open the interactive Visual Reaction Role Builder (shows all channels, roles & visual emojis)")
+async def cmd_reactionrole_setup(interaction: discord.Interaction):
+    if not is_server_owner_or_extraowner(interaction.guild, interaction.user.id):
+        await interaction.response.send_message(
+            "🔒 **Access Denied**: Only the Server Owner, Extra Owners, or Supreme Bot Owner can set up reaction roles.",
+            ephemeral=True
+        )
+        return
+
+    bot_member = interaction.guild.me or interaction.guild.get_member(bot.user.id)
+    if bot_member and not bot_member.guild_permissions.manage_roles:
+        await interaction.response.send_message("❌ I need the **Manage Roles** permission to assign reaction roles.", ephemeral=True)
+        return
+
+    init_ch = interaction.channel if isinstance(interaction.channel, discord.TextChannel) else None
+    view = ReactionRoleBuilderView(
+        guild=interaction.guild,
+        author_id=interaction.user.id,
+        initial_channel=init_ch
+    )
+    view.builder_interaction = interaction
+    await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
+
+@reactionrole_group.command(name="create", description="Create a reaction role panel (leave empty for Visual Builder with emoji previews & full lists)")
 @app_commands.describe(
-    channel="The channel where the reaction role message will be posted",
+    channel="Channel where panel is posted (leave empty to pick in Visual Builder or use current channel)",
     title="Title of the reaction role panel",
     description="Instructions or explanation of the roles",
-    emoji1="First emoji (custom or standard)",
-    role1="First role to assign",
+    emoji1="First emoji (custom or standard — leave empty to open Visual Builder!)",
+    role1="First role to assign (assignable roles only — dividers & bot roles filtered)",
     emoji2="Second emoji (optional)",
     role2="Second role (optional)",
     emoji3="Third emoji (optional)",
@@ -6831,30 +7774,37 @@ async def reaction_emoji_autocomplete(interaction: discord.Interaction, current:
     role6="Sixth role (optional)"
 )
 @app_commands.autocomplete(
+    channel=reaction_channel_autocomplete,
     emoji1=reaction_emoji_autocomplete,
+    role1=reaction_role_autocomplete,
     emoji2=reaction_emoji_autocomplete,
+    role2=reaction_role_autocomplete,
     emoji3=reaction_emoji_autocomplete,
+    role3=reaction_role_autocomplete,
     emoji4=reaction_emoji_autocomplete,
+    role4=reaction_role_autocomplete,
     emoji5=reaction_emoji_autocomplete,
-    emoji6=reaction_emoji_autocomplete
+    role5=reaction_role_autocomplete,
+    emoji6=reaction_emoji_autocomplete,
+    role6=reaction_role_autocomplete
 )
 async def cmd_reactionrole_create(
     interaction: discord.Interaction,
-    channel: discord.TextChannel,
-    title: str,
-    description: str,
-    emoji1: str,
-    role1: discord.Role,
+    channel: str = None,
+    title: str = None,
+    description: str = None,
+    emoji1: str = None,
+    role1: str = None,
     emoji2: str = None,
-    role2: discord.Role = None,
+    role2: str = None,
     emoji3: str = None,
-    role3: discord.Role = None,
+    role3: str = None,
     emoji4: str = None,
-    role4: discord.Role = None,
+    role4: str = None,
     emoji5: str = None,
-    role5: discord.Role = None,
+    role5: str = None,
     emoji6: str = None,
-    role6: discord.Role = None
+    role6: str = None
 ):
     await interaction.response.defer(ephemeral=True)
 
@@ -6865,10 +7815,41 @@ async def cmd_reactionrole_create(
         )
         return
 
-    bot_member = interaction.guild.get_member(bot.user.id)
-    if not interaction.guild.me.guild_permissions.manage_roles:
+    bot_member = interaction.guild.me or interaction.guild.get_member(bot.user.id)
+    if bot_member and not bot_member.guild_permissions.manage_roles:
         await interaction.followup.send("❌ I need the **Manage Roles** permission to assign reaction roles.", ephemeral=True)
         return
+
+    target_channel = resolve_reaction_channel(interaction.guild, channel) if channel else None
+    if channel and not target_channel:
+        await interaction.followup.send(f"❌ Could not find text channel `{channel}`. Try using `/reactionrole setup` for the full Channel menu.", ephemeral=True)
+        return
+    if not target_channel and isinstance(interaction.channel, discord.TextChannel):
+        target_channel = interaction.channel
+
+    # If either emoji1 or role1 is omitted, launch the Interactive Visual Builder pre-filled with user's inputs!
+    if not emoji1 or not role1:
+        staged_em = resolve_reaction_emoji(interaction.guild, emoji1) if emoji1 else None
+        staged_ro = resolve_reaction_role(interaction.guild, role1) if role1 else None
+        view = ReactionRoleBuilderView(
+            guild=interaction.guild,
+            author_id=interaction.user.id,
+            initial_channel=target_channel,
+            initial_title=title or "Reaction Roles",
+            initial_description=description or "React below to claim or remove your roles!",
+            initial_emoji_res=staged_em,
+            initial_role=staged_ro
+        )
+        view.builder_interaction = interaction
+        await interaction.followup.send(embed=view.build_embed(), view=view, ephemeral=True)
+        return
+
+    if not target_channel:
+        await interaction.followup.send("❌ Please specify a valid text channel.", ephemeral=True)
+        return
+
+    panel_title = title or "Reaction Roles"
+    panel_desc = description or "React below to claim your roles!"
 
     raw_pairs = [(emoji1, role1)]
     if emoji2 and role2: raw_pairs.append((emoji2, role2))
@@ -6878,10 +7859,17 @@ async def cmd_reactionrole_create(
     if emoji6 and role6: raw_pairs.append((emoji6, role6))
 
     resolved_pairs = []
-    for raw_em, ro in raw_pairs:
+    for raw_em, raw_role in raw_pairs:
+        ro = resolve_reaction_role(interaction.guild, raw_role)
+        if not ro:
+            await interaction.followup.send(f"❌ Could not find role `{raw_role}` in this server.", ephemeral=True)
+            return
+        if ro.managed or ro.is_default():
+            await interaction.followup.send(f"❌ **{ro.name}** is managed by Discord and cannot be manually assigned.", ephemeral=True)
+            return
         if bot_member and ro >= bot_member.top_role:
             await interaction.followup.send(
-                f"❌ Hierarchy error: My bot role ({bot_member.top_role.name}) must be placed above **{ro.name}** in Server Settings -> Roles.",
+                f"❌ Hierarchy error: My bot role (`{bot_member.top_role.name}`) must be placed above **{ro.name}** in Server Settings -> Roles.",
                 ephemeral=True
             )
             return
@@ -6889,7 +7877,7 @@ async def cmd_reactionrole_create(
         res = resolve_reaction_emoji(interaction.guild, raw_em)
         if not res:
             await interaction.followup.send(
-                f"❌ Could not resolve emoji `{raw_em}`. Please use a valid server emoji or standard emoji (e.g. 🔥, :crown:, or select from autocomplete).",
+                f"❌ Could not resolve emoji `{raw_em}`. Please use a valid server emoji, standard emoji (e.g. 🔥), or run `/reactionrole setup`.",
                 ephemeral=True
             )
             return
@@ -6898,55 +7886,61 @@ async def cmd_reactionrole_create(
 
     role_lines = []
     roles_map = {}
-    for display_str, reaction_obj, ro in resolved_pairs:
+    for display_str, _, ro in resolved_pairs:
         role_lines.append(f"• {display_str} ➔ {ro.mention}")
         roles_map[display_str] = ro.id
 
-    embed = discord.Embed(
-        title=f"🎭 {title}",
-        description=f"{description}\n\n**React below to claim your roles:**\n" + "\n".join(role_lines),
-        color=discord.Color.purple()
-    )
-    embed.set_footer(text="Click a reaction to get the role • Unreact to remove it")
+    embed = build_reaction_panel_embed(panel_title, panel_desc, role_lines)
 
     try:
-        msg = await channel.send(embed=embed)
+        msg = await target_channel.send(embed=embed)
     except Exception as e:
-        await interaction.followup.send(f"❌ Failed to send message in {channel.mention}: {e}", ephemeral=True)
+        await interaction.followup.send(f"❌ Failed to send message in {target_channel.mention}: {e}", ephemeral=True)
         return
 
-    for _, reaction_obj, _ in resolved_pairs:
+    failed_reactions = []
+    for display_str, reaction_obj, _ in resolved_pairs:
         try:
             await msg.add_reaction(reaction_obj)
             await asyncio.sleep(0.3)
         except Exception as e:
             print(f"[Reaction Role] Warning: could not add reaction {reaction_obj}: {e}", flush=True)
+            failed_reactions.append(display_str)
 
     rr_config = get_reaction_roles_config(interaction.guild.id)
     rr_config[str(msg.id)] = {
-        "channel_id": channel.id,
+        "channel_id": target_channel.id,
         "guild_id": interaction.guild.id,
-        "title": title,
+        "title": panel_title,
+        "description": panel_desc,
         "roles": roles_map
     }
     set_reaction_roles_config(interaction.guild.id, rr_config)
 
-    await interaction.followup.send(f"✅ Reaction role panel created successfully in {channel.mention}! Message ID: `{msg.id}`", ephemeral=True)
+    confirm_text = f"✅ Reaction role panel created successfully in {target_channel.mention}! [🔗 Jump to Panel]({msg.jump_url}) • Message ID: `{msg.id}`"
+    if failed_reactions:
+        confirm_text += f"\n⚠️ Could not add reaction(s): {', '.join(failed_reactions)}."
+    await interaction.followup.send(confirm_text, ephemeral=True)
 
 @reactionrole_group.command(name="add", description="Add an emoji and role to an existing message")
 @app_commands.describe(
-    message_id="The ID of the message to attach the reaction role to",
+    message_id="The message ID (or pick an existing reaction role panel)",
     emoji="The emoji for members to react with (custom or standard)",
-    role="The role to assign when reacted",
-    channel="The channel where the message exists (defaults to current channel)"
+    role="The role to assign when reacted (filtered to assignable roles)",
+    channel="Channel where the message exists (auto-detected for registered panels)"
 )
-@app_commands.autocomplete(emoji=reaction_emoji_autocomplete)
+@app_commands.autocomplete(
+    message_id=reaction_panel_autocomplete,
+    emoji=reaction_emoji_autocomplete,
+    role=reaction_role_autocomplete,
+    channel=reaction_channel_autocomplete
+)
 async def cmd_reactionrole_add(
     interaction: discord.Interaction,
     message_id: str,
     emoji: str,
-    role: discord.Role,
-    channel: discord.TextChannel = None
+    role: str,
+    channel: str = None
 ):
     await interaction.response.defer(ephemeral=True)
 
@@ -6954,14 +7948,29 @@ async def cmd_reactionrole_add(
         await interaction.followup.send("🔒 **Access Denied**: Only the Server Owner, Extra Owners, or Supreme Bot Owner can configure reaction roles.", ephemeral=True)
         return
 
-    bot_member = interaction.guild.get_member(bot.user.id)
-    if bot_member and role >= bot_member.top_role:
-        await interaction.followup.send(f"❌ Cannot assign {role.mention}: My bot role must be higher than this role.", ephemeral=True)
+    ro = resolve_reaction_role(interaction.guild, role)
+    if not ro:
+        await interaction.followup.send(f"❌ Could not find role `{role}` in this server.", ephemeral=True)
+        return
+    if ro.managed or ro.is_default():
+        await interaction.followup.send(f"❌ **{ro.name}** is managed by Discord and cannot be assigned manually.", ephemeral=True)
         return
 
-    target_channel = channel or interaction.channel
+    bot_member = interaction.guild.me or interaction.guild.get_member(bot.user.id)
+    if bot_member and ro >= bot_member.top_role:
+        await interaction.followup.send(f"❌ Cannot assign {ro.mention}: My bot role (`{bot_member.top_role.name}`) must be higher than this role.", ephemeral=True)
+        return
+
+    msg_key = str(message_id).strip()
+    rr_config = get_reaction_roles_config(interaction.guild.id)
+    target_channel = resolve_reaction_channel(interaction.guild, channel) if channel else None
+    if not target_channel and msg_key in rr_config:
+        target_channel = interaction.guild.get_channel(rr_config[msg_key].get("channel_id"))
+    if not target_channel:
+        target_channel = interaction.channel
+
     try:
-        msg = await target_channel.fetch_message(int(message_id))
+        msg = await target_channel.fetch_message(int(msg_key))
     except Exception:
         await interaction.followup.send(f"❌ Could not find message `{message_id}` in {target_channel.mention}.", ephemeral=True)
         return
@@ -6978,18 +7987,31 @@ async def cmd_reactionrole_add(
         await interaction.followup.send(f"❌ Failed to add reaction {display_str} to message: {e}", ephemeral=True)
         return
 
-    rr_config = get_reaction_roles_config(interaction.guild.id)
-    msg_key = str(msg.id)
     if msg_key not in rr_config:
         rr_config[msg_key] = {
             "channel_id": target_channel.id,
             "guild_id": interaction.guild.id,
             "roles": {}
         }
-    rr_config[msg_key]["roles"][display_str] = role.id
+    rr_config[msg_key]["roles"][display_str] = ro.id
     set_reaction_roles_config(interaction.guild.id, rr_config)
 
-    await interaction.followup.send(f"✅ Reaction role attached! Reacting with {display_str} on message `{message_id}` will grant {role.mention}.", ephemeral=True)
+    # Keep bot-authored reaction role panel embed in sync visually
+    if msg.author.id == bot.user.id and msg.embeds:
+        try:
+            roles_map = rr_config[msg_key].get("roles", {})
+            role_lines = [f"• {em_s} ➔ <@&{rid}>" for em_s, rid in roles_map.items()]
+            p_title = rr_config[msg_key].get("title") or msg.embeds[0].title or "Reaction Roles"
+            p_desc = rr_config[msg_key].get("description")
+            if not p_desc:
+                raw_desc = msg.embeds[0].description or ""
+                p_desc = raw_desc.split("\n\n**React below to claim your roles:**")[0] or "React below to claim your roles!"
+            updated_embed = build_reaction_panel_embed(p_title, p_desc, role_lines, msg.embeds[0].color)
+            await msg.edit(embed=updated_embed)
+        except Exception:
+            pass
+
+    await interaction.followup.send(f"✅ Reaction role attached! Reacting with {display_str} on [message `{message_id}`]({msg.jump_url}) will grant {ro.mention}.", ephemeral=True)
 
 @reactionrole_group.command(name="list", description="List all active reaction role panels in this server")
 async def cmd_reactionrole_list(interaction: discord.Interaction):
@@ -7001,13 +8023,15 @@ async def cmd_reactionrole_list(interaction: discord.Interaction):
     lines = []
     for msg_id, data in rr_config.items():
         ch_id = data.get("channel_id")
+        title = data.get("title") or "Reaction Role Panel"
         roles = data.get("roles", {})
-        pair_str = ", ".join([f"{em} ➔ <@&{rid}>" for em, rid in roles.items()])
-        lines.append(f"• **Msg ID `{msg_id}`** in <#{ch_id}>:\n  {pair_str}")
+        pair_str = "\n  ".join([f"{em} ➔ <@&{rid}>" for em, rid in roles.items()]) or "*None*"
+        jump = f"https://discord.com/channels/{interaction.guild.id}/{ch_id}/{msg_id}"
+        lines.append(f"• **{title}** in <#{ch_id}> ([Jump]({jump}) • ID `{msg_id}`):\n  {pair_str}")
 
     embed = discord.Embed(
         title="🎭 Active Reaction Roles",
-        description="\n\n".join(lines),
+        description="\n\n".join(lines)[:4000],
         color=discord.Color.purple()
     )
     await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -7016,6 +8040,10 @@ async def cmd_reactionrole_list(interaction: discord.Interaction):
 @app_commands.describe(
     message_id="The message ID to remove mappings for",
     emoji="Optional: remove only this specific emoji from the message"
+)
+@app_commands.autocomplete(
+    message_id=reaction_panel_autocomplete,
+    emoji=reaction_panel_emoji_autocomplete
 )
 async def cmd_reactionrole_remove(interaction: discord.Interaction, message_id: str, emoji: str = None):
     await interaction.response.defer(ephemeral=True)
@@ -7030,17 +8058,35 @@ async def cmd_reactionrole_remove(interaction: discord.Interaction, message_id: 
         await interaction.followup.send(f"❌ Message `{message_id}` is not registered as a reaction role panel.", ephemeral=True)
         return
 
+    panel_data = rr_config[msg_key]
+    ch = interaction.guild.get_channel(panel_data.get("channel_id"))
+    msg = None
+    if ch:
+        try:
+            msg = await ch.fetch_message(int(msg_key))
+        except Exception:
+            pass
+
     if emoji:
         res = resolve_reaction_emoji(interaction.guild, emoji)
         clean_target = res[0] if res else emoji.strip()
         matched_key = None
-        for k in rr_config[msg_key].get("roles", {}).keys():
-            if k == clean_target or clean_target in k or k.strip(":") == clean_target.strip(":"):
+        for k in panel_data.get("roles", {}).keys():
+            if k == emoji.strip() or k == clean_target or clean_target in k or k.strip(":") == clean_target.strip(":"):
                 matched_key = k
                 break
         if matched_key:
             del rr_config[msg_key]["roles"][matched_key]
             set_reaction_roles_config(interaction.guild.id, rr_config)
+            if msg and msg.author.id == bot.user.id and msg.embeds:
+                try:
+                    roles_map = rr_config[msg_key].get("roles", {})
+                    role_lines = [f"• {em_s} ➔ <@&{rid}>" for em_s, rid in roles_map.items()]
+                    p_title = panel_data.get("title") or msg.embeds[0].title or "Reaction Roles"
+                    p_desc = panel_data.get("description") or (msg.embeds[0].description or "").split("\n\n**React below to claim your roles:**")[0]
+                    await msg.edit(embed=build_reaction_panel_embed(p_title, p_desc, role_lines, msg.embeds[0].color))
+                except Exception:
+                    pass
             await interaction.followup.send(f"✅ Removed reaction role for {matched_key} from message `{message_id}`.", ephemeral=True)
         else:
             await interaction.followup.send(f"❌ Emoji `{emoji}` was not registered on message `{message_id}`.", ephemeral=True)
@@ -7049,11 +8095,63 @@ async def cmd_reactionrole_remove(interaction: discord.Interaction, message_id: 
         set_reaction_roles_config(interaction.guild.id, rr_config)
         await interaction.followup.send(f"✅ All reaction roles for message `{message_id}` have been deleted.", ephemeral=True)
 
+def match_reaction_role_id(roles_map: dict, payload_emoji: discord.PartialEmoji) -> int | None:
+    """Reliably match custom emoji ID, exact string, or normalized Unicode variation selector."""
+    if payload_emoji.id:
+        id_suffix = f":{payload_emoji.id}>"
+        for em_str, r_id in roles_map.items():
+            if id_suffix in em_str or em_str == str(payload_emoji.id):
+                return r_id
+
+    p_str = str(payload_emoji)
+    p_name = payload_emoji.name or ""
+    p_clean = p_name.replace("\ufe0f", "")
+    for em_str, r_id in roles_map.items():
+        if em_str == p_str or em_str == p_name or em_str.strip(":") == p_name:
+            return r_id
+        if not payload_emoji.id and p_clean and em_str.replace("\ufe0f", "") == p_clean:
+            return r_id
+    return None
+
 @bot.event
 async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     if payload.user_id == bot.user.id or not payload.guild_id:
         return
 
+    # 1. Intercept live Visual Builder reaction emoji capture prompts
+    waiter = reactionrole_emoji_waiters.get(payload.message_id)
+    if waiter and payload.user_id == waiter.get("user_id"):
+        reactionrole_emoji_waiters.pop(payload.message_id, None)
+        view: ReactionRoleBuilderView = waiter["view"]
+        guild = bot.get_guild(payload.guild_id)
+
+        try:
+            await waiter["message"].delete()
+        except Exception:
+            pass
+
+        if payload.emoji.id:
+            em_obj = (guild.get_emoji(payload.emoji.id) if guild else None) or bot.get_emoji(payload.emoji.id)
+            if em_obj:
+                view.pending_emoji_display = str(em_obj)
+                view.pending_emoji_obj = em_obj
+                view.status_note = f"✅ Captured emoji {view.pending_emoji_display} from your reaction! Select a role and click ➕ Add Pair."
+            else:
+                view.status_note = "⚠️ That custom emoji is from another server the bot is not in — pick a server emoji or standard emoji instead!"
+        else:
+            em_str = str(payload.emoji)
+            view.pending_emoji_display = em_str
+            view.pending_emoji_obj = em_str
+            view.status_note = f"✅ Captured emoji {em_str} from your reaction! Select a role and click ➕ Add Pair."
+
+        view.rebuild_components()
+        try:
+            await waiter["interaction"].edit_original_response(embed=view.build_embed(), view=view)
+        except Exception as e:
+            print(f"[Reaction Role Capture Warning] Could not refresh builder: {e}", flush=True)
+        return
+
+    # 2. Normal Reaction Role assignment
     config = load_server_config()
     rr_config = config.get(str(payload.guild_id), {}).get("reaction_roles", {})
     msg_key = str(payload.message_id)
@@ -7061,25 +8159,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         return
 
     roles_map = rr_config[msg_key].get("roles", {})
-    matched_role_id = None
-    for em_str, r_id in roles_map.items():
-        # Match by custom emoji ID
-        if payload.emoji.id and str(payload.emoji.id) in em_str:
-            matched_role_id = r_id
-            break
-        # Match by exact str representation
-        if em_str == str(payload.emoji):
-            matched_role_id = r_id
-            break
-        # Match by name or stripped colon name
-        if em_str == payload.emoji.name or em_str.strip(":") == payload.emoji.name:
-            matched_role_id = r_id
-            break
-        # Match unicode character
-        if not payload.emoji.id and payload.emoji.name and (payload.emoji.name == em_str or payload.emoji.name in em_str):
-            matched_role_id = r_id
-            break
-
+    matched_role_id = match_reaction_role_id(roles_map, payload.emoji)
     if not matched_role_id:
         return
 
@@ -7116,25 +8196,7 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
         return
 
     roles_map = rr_config[msg_key].get("roles", {})
-    matched_role_id = None
-    for em_str, r_id in roles_map.items():
-        # Match by custom emoji ID
-        if payload.emoji.id and str(payload.emoji.id) in em_str:
-            matched_role_id = r_id
-            break
-        # Match by exact str representation
-        if em_str == str(payload.emoji):
-            matched_role_id = r_id
-            break
-        # Match by name or stripped colon name
-        if em_str == payload.emoji.name or em_str.strip(":") == payload.emoji.name:
-            matched_role_id = r_id
-            break
-        # Match unicode character
-        if not payload.emoji.id and payload.emoji.name and (payload.emoji.name == em_str or payload.emoji.name in em_str):
-            matched_role_id = r_id
-            break
-
+    matched_role_id = match_reaction_role_id(roles_map, payload.emoji)
     if not matched_role_id:
         return
 
@@ -7241,7 +8303,8 @@ def get_help_embed(category: str, guild: discord.Guild = None) -> discord.Embed:
             description="Self-assignable reaction roles and extraordinary member onboarding cards:",
             color=discord.Color.purple()
         )
-        embed.add_field(name="🎭 /reactionrole create", value="Create a reaction role panel with up to 6 roles *(Owner/Extraowner)*.", inline=False)
+        embed.add_field(name="🎛️ /reactionrole setup", value="Open the Interactive Visual Reaction Role Builder with visual emoji icons, all channels & filtered roles *(Owner/Extraowner)*.", inline=False)
+        embed.add_field(name="🎭 /reactionrole create", value="Create a reaction role panel (inline or leave empty for Visual Builder, up to 20 roles) *(Owner/Extraowner)*.", inline=False)
         embed.add_field(name="➕ /reactionrole add", value="Attach an emoji & role to an existing message *(Owner/Extraowner)*.", inline=False)
         embed.add_field(name="📜 /reactionrole list", value="View active reaction role messages in the server.", inline=False)
         embed.add_field(name="🗑️ /reactionrole remove", value="Delete reaction role mappings *(Owner/Extraowner)*.", inline=False)
@@ -7349,6 +8412,7 @@ async def main():
         await bot.start(TOKEN, reconnect=True)
 
 if __name__ == "__main__":
+    ensure_single_instance()
     print("=== Discord Bot Process Starting ===", flush=True)
 
     if not TOKEN:
