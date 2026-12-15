@@ -8223,6 +8223,340 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
 
 
 # ==============================================================================
+# INTERACTIVE CHECKLIST SYSTEM (/checklist)
+# ==============================================================================
+def get_checklists_config(guild_id: int | None) -> dict:
+    config = load_server_config()
+    scope_key = str(guild_id) if guild_id else "dm"
+    return config.get(scope_key, {}).get("checklists", {})
+
+def set_checklists_config(guild_id: int | None, checklists: dict):
+    config = load_server_config()
+    scope_key = str(guild_id) if guild_id else "dm"
+    if scope_key not in config:
+        config[scope_key] = {}
+    config[scope_key]["checklists"] = checklists
+    save_server_config(config)
+
+def parse_checklist_tasks(raw_text: str) -> list[str]:
+    """Parse newline, pipe, or comma-separated tasks into clean task strings (max 20)."""
+    if not raw_text:
+        return []
+    if "\n" in raw_text:
+        parts = raw_text.splitlines()
+    elif "|" in raw_text:
+        parts = raw_text.split("|")
+    else:
+        parts = raw_text.split(",")
+
+    cleaned = []
+    for p in parts:
+        item = re.sub(r"^\s*(?:[-*•]+|\[\s*[xX]?\s*\])\s*", "", p).strip()
+        if item:
+            cleaned.append(item[:200])
+        if len(cleaned) >= 20:
+            break
+    return cleaned
+
+def build_checklist_embed(data: dict) -> discord.Embed:
+    title = data.get("title") or "My Checklist"
+    tasks = data.get("tasks", [])
+    shared = bool(data.get("shared", False))
+    owner_id = data.get("owner_id")
+
+    total = len(tasks)
+    done_count = sum(1 for t in tasks if t.get("done"))
+    pct = int((done_count / total) * 100) if total > 0 else 0
+    filled = int(round((done_count / total) * 10)) if total > 0 else 0
+    bar = "█" * filled + "░" * (10 - filled)
+
+    lines = []
+    for idx, t in enumerate(tasks, 1):
+        txt = t.get("text", "")
+        if t.get("done"):
+            lines.append(f"✅ **`{idx}.`** ~~{txt}~~")
+        else:
+            lines.append(f"⬜ **`{idx}.`** {txt}")
+
+    task_block = "\n".join(lines) if lines else "*No tasks yet — click **➕ Add Task** below to add some!*"
+    all_done = total > 0 and done_count == total
+    color = discord.Color.green() if all_done else discord.Color.blurple()
+
+    embed = discord.Embed(
+        title=f"📋 {title}",
+        description=(
+            f"**Progress:** `{bar}` **{done_count}/{total}** (`{pct}%`)"
+            + (" 🎉 **All Done!**" if all_done else "")
+            + f"\n\n{task_block}"
+        )[:4000],
+        color=color
+    )
+    if owner_id:
+        access_label = "🌐 Shared (Anyone can tick)" if shared else "🔒 Personal (Creator only)"
+        embed.add_field(name="Checklist Info", value=f"**Owner:** <@{owner_id}> • **Mode:** {access_label}", inline=False)
+    embed.set_footer(text="Tap any task button below to tick ✅ or untick ⬜")
+    return embed
+
+def build_checklist_view(data: dict) -> discord.ui.View:
+    tasks = data.get("tasks", [])[:20]
+    shared = bool(data.get("shared", False))
+    total = len(tasks)
+    done_count = sum(1 for t in tasks if t.get("done"))
+    all_done = total > 0 and done_count == total
+
+    view = discord.ui.View(timeout=None)
+    for idx, t in enumerate(tasks):
+        is_done = bool(t.get("done"))
+        raw_lbl = (t.get("text") or f"Task {idx+1}").strip()
+        short_lbl = raw_lbl if len(raw_lbl) <= 26 else raw_lbl[:23] + "..."
+        view.add_item(discord.ui.Button(
+            label=f"{idx+1}. {short_lbl}"[:80],
+            emoji="✅" if is_done else "⬜",
+            style=discord.ButtonStyle.success if is_done else discord.ButtonStyle.secondary,
+            custom_id=f"checklist:toggle:{idx}",
+            row=idx // 5
+        ))
+
+    ctrl_row = ((total + 4) // 5) if total > 0 else 0
+    view.add_item(discord.ui.Button(
+        label="Add Task",
+        emoji="➕",
+        style=discord.ButtonStyle.primary,
+        custom_id="checklist:add",
+        disabled=(total >= 20),
+        row=ctrl_row
+    ))
+    view.add_item(discord.ui.Button(
+        label="Untick All" if all_done else "Tick All",
+        emoji="⬜" if all_done else "✅",
+        style=discord.ButtonStyle.secondary,
+        custom_id="checklist:toggle_all",
+        disabled=(total == 0),
+        row=ctrl_row
+    ))
+    view.add_item(discord.ui.Button(
+        label="Clear Done",
+        emoji="🧹",
+        style=discord.ButtonStyle.secondary,
+        custom_id="checklist:clear_done",
+        disabled=(done_count == 0),
+        row=ctrl_row
+    ))
+    view.add_item(discord.ui.Button(
+        label="Shared" if shared else "Personal",
+        emoji="🌐" if shared else "🔒",
+        style=discord.ButtonStyle.secondary,
+        custom_id="checklist:toggle_shared",
+        row=ctrl_row
+    ))
+    view.add_item(discord.ui.Button(
+        label="Delete",
+        emoji="🗑️",
+        style=discord.ButtonStyle.danger,
+        custom_id="checklist:delete",
+        row=ctrl_row
+    ))
+    return view
+
+class ChecklistCreateModal(discord.ui.Modal, title="📋 Create Interactive Checklist"):
+    title_input = discord.ui.TextInput(
+        label="Checklist Title",
+        placeholder="e.g. Daily Todo / Server Setup",
+        max_length=120,
+        required=True
+    )
+    tasks_input = discord.ui.TextInput(
+        label="Tasks (one per line, or comma-separated)",
+        style=discord.TextStyle.paragraph,
+        placeholder="Example:\nSetup reaction roles\nCheck server logs\nHost event at 8 PM",
+        max_length=1500,
+        required=True
+    )
+
+    def __init__(self, default_title: str = None, shared: bool = False):
+        super().__init__()
+        self.shared = shared
+        self.title_input.default = (default_title or "My Checklist")[:120]
+
+    async def on_submit(self, interaction: discord.Interaction):
+        parsed = parse_checklist_tasks(self.tasks_input.value)
+        if not parsed:
+            await interaction.response.send_message("❌ Please enter at least one valid task.", ephemeral=True)
+            return
+
+        data = {
+            "channel_id": interaction.channel_id,
+            "owner_id": interaction.user.id,
+            "title": self.title_input.value.strip() or "My Checklist",
+            "shared": self.shared,
+            "tasks": [{"text": t, "done": False} for t in parsed]
+        }
+        embed = build_checklist_embed(data)
+        view = build_checklist_view(data)
+        await interaction.response.send_message(embed=embed, view=view)
+        msg = await interaction.original_response()
+        all_cl = get_checklists_config(interaction.guild_id)
+        all_cl[str(msg.id)] = data
+        set_checklists_config(interaction.guild_id, all_cl)
+
+class ChecklistAddTaskModal(discord.ui.Modal, title="➕ Add Tasks to Checklist"):
+    new_tasks_input = discord.ui.TextInput(
+        label="New Task(s) (one per line, or comma-separated)",
+        style=discord.TextStyle.paragraph,
+        placeholder="Enter task(s) to add...",
+        max_length=1000,
+        required=True
+    )
+
+    def __init__(self, guild_id: int | None, message_id: str):
+        super().__init__()
+        self.guild_id = guild_id
+        self.message_id = message_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        all_cl = get_checklists_config(self.guild_id)
+        data = all_cl.get(self.message_id)
+        if not data:
+            await interaction.response.send_message("❌ This checklist no longer exists.", ephemeral=True)
+            return
+
+        to_add = parse_checklist_tasks(self.new_tasks_input.value)
+        if not to_add:
+            await interaction.response.send_message("❌ Please enter at least one valid task.", ephemeral=True)
+            return
+
+        tasks = data.get("tasks", [])
+        remaining = max(0, 20 - len(tasks))
+        if remaining == 0:
+            await interaction.response.send_message("⚠️ This checklist already has the maximum of 20 tasks!", ephemeral=True)
+            return
+
+        for item in to_add[:remaining]:
+            tasks.append({"text": item, "done": False})
+        data["tasks"] = tasks
+        all_cl[self.message_id] = data
+        set_checklists_config(self.guild_id, all_cl)
+
+        await interaction.response.edit_message(embed=build_checklist_embed(data), view=build_checklist_view(data))
+
+@bot.listen("on_interaction")
+async def on_checklist_interaction(interaction: discord.Interaction):
+    if interaction.type != discord.InteractionType.component:
+        return
+    custom_id = (interaction.data or {}).get("custom_id", "")
+    if not custom_id.startswith("checklist:"):
+        return
+
+    msg = interaction.message
+    if not msg:
+        return
+
+    msg_key = str(msg.id)
+    all_cl = get_checklists_config(interaction.guild_id)
+    data = all_cl.get(msg_key)
+    if not data:
+        await interaction.response.send_message("⚠️ This checklist data was not found or has expired.", ephemeral=True)
+        return
+
+    owner_id = data.get("owner_id")
+    is_owner = (interaction.user.id == owner_id)
+    is_admin = bool(interaction.guild and is_server_owner_or_extraowner(interaction.guild, interaction.user.id))
+    shared = bool(data.get("shared", False))
+
+    if custom_id in ("checklist:toggle_shared", "checklist:delete"):
+        if not (is_owner or is_admin):
+            await interaction.response.send_message("🔒 Only the checklist creator (or Server/Extra Owner) can do this.", ephemeral=True)
+            return
+    elif not (shared or is_owner or is_admin):
+        await interaction.response.send_message("🔒 This checklist is **Personal** — only the creator can tick or edit it.", ephemeral=True)
+        return
+
+    if custom_id.startswith("checklist:toggle:"):
+        try:
+            idx = int(custom_id.split(":")[-1])
+        except ValueError:
+            return
+        tasks = data.get("tasks", [])
+        if 0 <= idx < len(tasks):
+            tasks[idx]["done"] = not bool(tasks[idx].get("done"))
+            data["tasks"] = tasks
+            all_cl[msg_key] = data
+            set_checklists_config(interaction.guild_id, all_cl)
+        await interaction.response.edit_message(embed=build_checklist_embed(data), view=build_checklist_view(data))
+
+    elif custom_id == "checklist:add":
+        await interaction.response.send_modal(ChecklistAddTaskModal(interaction.guild_id, msg_key))
+
+    elif custom_id == "checklist:toggle_all":
+        tasks = data.get("tasks", [])
+        all_done = len(tasks) > 0 and all(t.get("done") for t in tasks)
+        for t in tasks:
+            t["done"] = not all_done
+        data["tasks"] = tasks
+        all_cl[msg_key] = data
+        set_checklists_config(interaction.guild_id, all_cl)
+        await interaction.response.edit_message(embed=build_checklist_embed(data), view=build_checklist_view(data))
+
+    elif custom_id == "checklist:clear_done":
+        data["tasks"] = [t for t in data.get("tasks", []) if not t.get("done")]
+        all_cl[msg_key] = data
+        set_checklists_config(interaction.guild_id, all_cl)
+        await interaction.response.edit_message(embed=build_checklist_embed(data), view=build_checklist_view(data))
+
+    elif custom_id == "checklist:toggle_shared":
+        data["shared"] = not shared
+        all_cl[msg_key] = data
+        set_checklists_config(interaction.guild_id, all_cl)
+        await interaction.response.edit_message(embed=build_checklist_embed(data), view=build_checklist_view(data))
+
+    elif custom_id == "checklist:delete":
+        all_cl.pop(msg_key, None)
+        set_checklists_config(interaction.guild_id, all_cl)
+        try:
+            await interaction.response.defer()
+            await msg.delete()
+        except Exception:
+            try:
+                await interaction.edit_original_response(
+                    embed=discord.Embed(title="🗑️ Checklist Deleted", description="This checklist has been removed.", color=discord.Color.dark_grey()),
+                    view=None
+                )
+            except Exception:
+                pass
+
+@bot.tree.command(name="checklist", description="Create a touchable interactive checklist panel to tick & untick tasks")
+@app_commands.describe(
+    title="Title of your checklist (optional, defaults to 'My Checklist')",
+    tasks="Tasks separated by commas or | (leave empty to type in a multi-line popup!)",
+    shared="Allow anyone in the server to tick/untick tasks (default: False = Personal)"
+)
+async def cmd_checklist(interaction: discord.Interaction, title: str = None, tasks: str = None, shared: bool = False):
+    if not tasks or not tasks.strip():
+        await interaction.response.send_modal(ChecklistCreateModal(default_title=title, shared=shared))
+        return
+
+    parsed = parse_checklist_tasks(tasks)
+    if not parsed:
+        await interaction.response.send_message("❌ Please provide at least one valid task.", ephemeral=True)
+        return
+
+    data = {
+        "channel_id": interaction.channel_id,
+        "owner_id": interaction.user.id,
+        "title": (title or "My Checklist").strip(),
+        "shared": shared,
+        "tasks": [{"text": t, "done": False} for t in parsed]
+    }
+    embed = build_checklist_embed(data)
+    view = build_checklist_view(data)
+    await interaction.response.send_message(embed=embed, view=view)
+    msg = await interaction.original_response()
+    all_cl = get_checklists_config(interaction.guild_id)
+    all_cl[str(msg.id)] = data
+    set_checklists_config(interaction.guild_id, all_cl)
+
+
+# ==============================================================================
 # HELP COMMAND SYSTEM (/help with interactive category selection)
 # ==============================================================================
 def get_help_embed(category: str, guild: discord.Guild = None) -> discord.Embed:
@@ -8274,6 +8608,7 @@ def get_help_embed(category: str, guild: discord.Guild = None) -> discord.Embed:
         embed.add_field(name="✏️ /changenick", value="Change or reset a member's server nickname.", inline=False)
         embed.add_field(name="👥 /rolemembers", value="List all members carrying a specific role.", inline=False)
         embed.add_field(name="🎯 /snipe", value="Inspect recently deleted messages in the channel.", inline=False)
+        embed.add_field(name="📋 /checklist", value="Create a touchable checklist panel with tick/untick buttons.", inline=False)
         embed.add_field(name="📋 /audit", value="Inspect recent server audit log actions.", inline=False)
         embed.add_field(name="📊 /serverinfo | /info", value="Display server statistics or detailed user information.", inline=False)
         embed.add_field(name="🖼️ /avatar | /banner", value="Display user or server avatars and banners in 4K resolution.", inline=False)
